@@ -118,6 +118,7 @@ export async function fetchSuggestions(query: string, tipoVeiculo: string = 'car
 
 export async function matchListingsFipe(
   items: FipeMatchRequestItem[],
+  signal?: AbortSignal,
 ): Promise<FipeMatchBatchResponse> {
   if (items.length === 0) {
     return { dataset_available: true, matches: {} };
@@ -127,6 +128,7 @@ export async function matchListingsFipe(
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ items }),
+      signal,
     });
     if (!res.ok) {
       return { dataset_available: false, matches: {} };

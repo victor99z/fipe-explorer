@@ -1386,6 +1386,7 @@ export class PocketBaseAdapter implements DbAdapter {
       fipe_ref_period: data.fipeRefPeriod,
       fipe_diff_pct: data.fipeDiffPct,
     };
+    if (data.year && data.year > 0) body.year = data.year;
     if (data.engineSize) body.engine_size = data.engineSize;
     if (data.isTurbo !== undefined) body.is_turbo = Boolean(data.isTurbo);
     if (data.transmission) body.transmission = data.transmission;
@@ -1403,6 +1404,25 @@ export class PocketBaseAdapter implements DbAdapter {
           "id,ref,text_description,price,year,brand,model,version,transmission,fuel,engine_size,is_turbo,fipe_price",
       });
     return res.items.map(toCarroRow);
+  }
+
+  async getCarrosPageForFipeRematch(
+    page: number,
+    perPage: number,
+  ): Promise<{ items: CarroRow[]; totalPages: number }> {
+    await this.ensureAuth();
+    const res = await this.pb
+      .collection(PB_CAR_COLLECTIONS.CARROS)
+      .getList<Record<string, unknown>>(page, perPage, {
+        filter: "year > 0",
+        sort: "id",
+        fields:
+          "id,ref,text_description,price,year,brand,model,version,transmission,fuel,engine_size,is_turbo,fipe_price,fipe_code,fipe_ref_period",
+      });
+    return {
+      items: res.items.map(toCarroRow),
+      totalPages: Math.max(1, res.totalPages || 1),
+    };
   }
 
   async getActiveCarrosStaleSince(

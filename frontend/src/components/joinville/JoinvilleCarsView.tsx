@@ -23,6 +23,7 @@ import {
   applyCarImageFallback,
   CAMBIO_FILTER_OPTIONS,
   DEFAULT_REGIONAL_CITIES,
+  enrichCarsWithLiveFipe,
   fetchCarFacetsAndStats,
   fetchPagedCarListings,
   isRequestAbortError,
@@ -452,16 +453,18 @@ export default function JoinvilleCarsView({
       },
       controller.signal,
     )
-      .then((res) => {
+      .then(async (res) => {
         if (requestSeqRef.current !== seq || controller.signal.aborted) return;
-        setCarros(res.items);
+        const enrichedItems = await enrichCarsWithLiveFipe(res.items, controller.signal);
+        if (requestSeqRef.current !== seq || controller.signal.aborted) return;
+        setCarros(enrichedItems);
         setTotalItems(res.totalItems);
         setTotalPages(res.totalPages);
         if (res.page !== page && page > res.totalPages) {
           setPage(res.totalPages);
         }
         setSelectedCar((cur) =>
-          cur ? res.items.find((c) => c.id === cur.id) ?? cur : null,
+          cur ? enrichedItems.find((c) => c.id === cur.id) ?? cur : null,
         );
       })
       .catch((err) => {

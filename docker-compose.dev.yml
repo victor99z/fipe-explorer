@@ -33,7 +33,7 @@ services:
       - ./backend:/app/backend
       - ./server.py:/app/server.py
       - ./scripts:/app/scripts
-      - ./data:/app/data
+      - ${FIPEX_DATA_DIR:-./data}:/app/data
     ports:
       - "8000:8000"
     networks:

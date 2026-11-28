@@ -353,6 +353,66 @@ def prune_sqlite_db(
         conn.close()
 
 
+def maybe_rematch_sqlite_db(
+    db_path: Path,
+    parquet_override: Path | None = None,
+    enabled: bool = True,
+) -> None:
+    """Reprocessa o match FIPE em data.db caso DuckDB + parquet estejam disponiveis."""
+    if not enabled:
+        print("Reprocessamento FIPE ignorado (--no-rematch-fipe).")
+        return
+
+    root = repo_root()
+    rematch_script = root / "scripts" / "rematch_fipe.py"
+    if not rematch_script.is_file():
+        return
+
+    try:
+        if str(root) not in sys.path:
+            sys.path.insert(0, str(root))
+        from scripts.rematch_fipe import discover_parquet_file, load_fipe_catalog, rematch_sqlite_db
+
+        parquet_path = parquet_override or discover_parquet_file()
+        if not parquet_path or not parquet_path.is_file():
+            print(
+                "Aviso: arquivo parquet FIPE nao encontrado; mantendo matches FIPE originais do backup.",
+                file=sys.stderr,
+            )
+            return
+
+        catalog = load_fipe_catalog(parquet_path)
+        rematch_sqlite_db(db_path=db_path, catalog=catalog, dry_run=False, update_history=True)
+        return
+    except ImportError:
+        pass
+
+    # Interpretador atual nao possui duckdb; tenta o .venv do repo ou da worktree principal.
+    venv_candidates: list[Path] = [root / ".venv" / "bin" / "python"]
+    common_root = git_common_repo_root(root)
+    if common_root and common_root != root:
+        venv_candidates.append(common_root / ".venv" / "bin" / "python")
+
+    venv_python = next((p for p in venv_candidates if p.is_file()), None)
+    if not venv_python:
+        print(
+            "Aviso: duckdb nao encontrado no Python atual nem em .venv; mantendo matches FIPE originais do backup.",
+            file=sys.stderr,
+        )
+        return
+
+    cmd = [str(venv_python), str(rematch_script), "--db-path", str(db_path)]
+    if parquet_override:
+        cmd.extend(["--parquet", str(parquet_override)])
+
+    res = subprocess.run(cmd, check=False)
+    if res.returncode != 0:
+        print(
+            f"Aviso: reprocessamento FIPE retornou codigo {res.returncode}; mantendo matches existentes.",
+            file=sys.stderr,
+        )
+
+
 def iter_kept_storage_infos(
     zf: zipfile.ZipFile,
     kept_collection_ids: set[str],
@@ -379,6 +439,8 @@ def prepare_seed_zip(
     include_images: bool = True,
     include_auxiliary: bool = False,
     sanitize_settings: bool = True,
+    rematch_fipe: bool = True,
+    parquet_path: Path | None = None,
 ) -> Path:
     if not input_zip.is_file():
         raise FileNotFoundError(f"Backup de entrada nao encontrado: {input_zip}")
@@ -418,6 +480,8 @@ def prepare_seed_zip(
                 print("Colecoes removidas: " + ", ".join(c.name for c in dropped_cols))
             if setting_changes:
                 print("Settings dev sanitizados: " + "; ".join(setting_changes))
+
+            maybe_rematch_sqlite_db(db_path, parquet_override=parquet_path, enabled=rematch_fipe)
 
             try:
                 with zipfile.ZipFile(tmp_output, "w", allowZip64=True) as zout:
@@ -474,6 +538,8 @@ def restore_to_directory(
     include_auxiliary: bool,
     sanitize_settings: bool,
     force: bool,
+    rematch_fipe: bool = True,
+    parquet_path: Path | None = None,
 ) -> None:
     if (target_dir / "data.db").exists() and not force:
         raise FileExistsError(
@@ -509,6 +575,8 @@ def restore_to_directory(
             )
             if setting_changes:
                 print("Settings dev sanitizados: " + "; ".join(setting_changes))
+
+            maybe_rematch_sqlite_db(db_path, parquet_override=parquet_path, enabled=rematch_fipe)
 
             for optional_root in ("types.d.ts", "auxiliary.db"):
                 if optional_root == "auxiliary.db" and not include_auxiliary:
@@ -624,6 +692,8 @@ def restore_to_docker_volume(
     sanitize_settings: bool,
     force: bool,
     helper_image: str = "alpine:3.21",
+    rematch_fipe: bool = True,
+    parquet_path: Path | None = None,
 ) -> None:
     t0 = time.monotonic()
     attached = running_containers_using_volume(volume_name)
@@ -686,6 +756,8 @@ def restore_to_docker_volume(
                 )
                 if setting_changes:
                     print("Settings dev sanitizados: " + "; ".join(setting_changes))
+
+                maybe_rematch_sqlite_db(db_path, parquet_override=parquet_path, enabled=rematch_fipe)
 
                 print(f"Enviando dados para o volume Docker '{volume_name}'...")
                 proc = subprocess.Popen(
@@ -785,6 +857,16 @@ def add_filter_args(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Nao altera configuracoes em _params (SMTP/S3/appURL/rateLimits).",
     )
+    parser.add_argument(
+        "--no-rematch-fipe",
+        action="store_true",
+        help="Nao reprocessa os codigos/precos FIPE apos extrair data.db.",
+    )
+    parser.add_argument(
+        "--parquet",
+        type=Path,
+        help="Caminho para o arquivo parquet FIPE usado no rematch automatico.",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -861,6 +943,8 @@ def main(argv: list[str] | None = None) -> int:
             include_images=not args.no_images,
             include_auxiliary=args.include_auxiliary,
             sanitize_settings=not args.no_sanitize_settings,
+            rematch_fipe=not args.no_rematch_fipe,
+            parquet_path=args.parquet,
         )
         return 0
 
@@ -878,6 +962,8 @@ def main(argv: list[str] | None = None) -> int:
                 include_auxiliary=args.include_auxiliary,
                 sanitize_settings=not args.no_sanitize_settings,
                 force=args.force,
+                rematch_fipe=not args.no_rematch_fipe,
+                parquet_path=args.parquet,
             )
         else:
             volume_name = args.volume or resolve_compose_volume_name(args.compose_file)
@@ -891,6 +977,8 @@ def main(argv: list[str] | None = None) -> int:
                 include_auxiliary=args.include_auxiliary,
                 sanitize_settings=not args.no_sanitize_settings,
                 force=args.force,
+                rematch_fipe=not args.no_rematch_fipe,
+                parquet_path=args.parquet,
             )
         return 0
 

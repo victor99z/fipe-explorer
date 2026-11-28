@@ -605,9 +605,11 @@ export class SqliteAdapter implements DbAdapter {
   }
 
   async updateCarroFipe(id: string, data: CarroFipePatch): Promise<void> {
+    const yearVal = data.year && data.year > 0 ? data.year : 0;
     this.db
       .prepare(
         `UPDATE carros_temp SET
+          year = CASE WHEN ? > 0 THEN ? ELSE year END,
           engine_size = COALESCE(NULLIF(?, ''), engine_size),
           is_turbo = CASE WHEN ? = 1 THEN 1 ELSE is_turbo END,
           transmission = COALESCE(NULLIF(?, ''), transmission),
@@ -623,6 +625,8 @@ export class SqliteAdapter implements DbAdapter {
         WHERE id = ?`,
       )
       .run(
+        yearVal,
+        yearVal,
         data.engineSize ?? "",
         data.isTurbo ? 1 : 0,
         data.transmission ?? "",
@@ -646,6 +650,27 @@ export class SqliteAdapter implements DbAdapter {
       )
       .all(limit) as Record<string, unknown>[];
     return rows.map(mapCarroRow);
+  }
+
+  async getCarrosPageForFipeRematch(
+    page: number,
+    perPage: number,
+  ): Promise<{ items: CarroRow[]; totalPages: number }> {
+    const safePage = Math.max(1, page);
+    const safePerPage = Math.max(1, perPage);
+    const countRow = this.db
+      .prepare("SELECT COUNT(*) AS cnt FROM carros_temp WHERE year > 0")
+      .get() as { cnt: number } | null;
+    const total = Number(countRow?.cnt ?? 0);
+    const totalPages = Math.max(1, Math.ceil(total / safePerPage));
+    const offset = (safePage - 1) * safePerPage;
+    const rows = this.db
+      .prepare("SELECT * FROM carros_temp WHERE year > 0 ORDER BY id LIMIT ? OFFSET ?")
+      .all(safePerPage, offset) as Record<string, unknown>[];
+    return {
+      items: rows.map(mapCarroRow),
+      totalPages,
+    };
   }
 
   async getActiveCarrosStaleSince(

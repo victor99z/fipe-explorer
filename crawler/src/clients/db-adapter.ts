@@ -192,6 +192,7 @@ export interface CarroUpdate {
 }
 
 export interface CarroFipePatch {
+  year?: number;
   engineSize?: string;
   isTurbo?: boolean;
   transmission?: string;
@@ -459,6 +460,10 @@ export interface DbAdapter {
   patchCarro(id: string, data: CarroPatch): Promise<void>;
   updateCarroFipe(id: string, data: CarroFipePatch): Promise<void>;
   getCarrosMissingFipe(limit: number): Promise<CarroRow[]>;
+  getCarrosPageForFipeRematch(
+    page: number,
+    perPage: number,
+  ): Promise<{ items: CarroRow[]; totalPages: number }>;
   getActiveCarrosStaleSince(
     seenBefore: Date,
     limit: number,

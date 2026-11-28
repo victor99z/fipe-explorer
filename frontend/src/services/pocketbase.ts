@@ -1,5 +1,6 @@
 import PocketBase, { ClientResponseError } from 'pocketbase';
-import type { FipeMatchResult } from '../types/vehicle';
+import { matchListingsFipe } from './api';
+import type { FipeMatchRequestItem, FipeMatchResult } from '../types/vehicle';
 
 export const PB_CAR_COLLECTIONS = {
   CARROS: 'carros_temp',
@@ -1040,6 +1041,82 @@ export async function fetchCarFacetsAndStats(
     brands: [...brands].sort(),
     fuels: [...fuels].sort(),
   };
+}
+
+function parseFipeRefPeriodScore(period?: string | null): number | null {
+  const match = (period ?? '').trim().match(/^(\d{1,2})\/(\d{4})$/);
+  if (!match) return null;
+  const month = parseInt(match[1], 10);
+  const year = parseInt(match[2], 10);
+  if (!Number.isFinite(month) || !Number.isFinite(year) || month < 1 || month > 12) {
+    return null;
+  }
+  return year * 100 + month;
+}
+
+function compareFipeRefPeriod(a?: string | null, b?: string | null): number {
+  const scoreA = parseFipeRefPeriodScore(a);
+  const scoreB = parseFipeRefPeriodScore(b);
+  if (scoreA === null || scoreB === null) return 0;
+  return scoreA - scoreB;
+}
+
+/**
+ * Revalidates FIPE matches for a page of car listings against the live backend matcher,
+ * preventing stale or mismatched PocketBase FIPE references from being displayed.
+ */
+export async function enrichCarsWithLiveFipe(
+  items: CarListingItem[],
+  signal?: AbortSignal,
+): Promise<CarListingItem[]> {
+  if (items.length === 0) return items;
+
+  const candidates: FipeMatchRequestItem[] = items
+    .filter((car) => car.year !== null && car.year > 0)
+    .map((car) => ({
+      id: car.id,
+      brand: car.brand || undefined,
+      model: car.model || undefined,
+      version: car.version || undefined,
+      year: car.year,
+      fuel: car.fuel || undefined,
+      transmission: car.transmission || undefined,
+      title: car.textDescription || car.title,
+    }));
+
+  if (candidates.length === 0) return items;
+
+  const res = await matchListingsFipe(candidates, signal);
+  if (signal?.aborted || !res.dataset_available || Object.keys(res.matches).length === 0) {
+    return items;
+  }
+
+  return items.map((car) => {
+    const liveMatch = res.matches[car.id];
+    if (!liveMatch || !(liveMatch.valor > 0)) return car;
+
+    const shouldApply =
+      !car.fipeMatch ||
+      liveMatch.codigo_fipe !== car.fipeMatch.codigo_fipe ||
+      compareFipeRefPeriod(liveMatch.periodo_referencia, car.fipeMatch.periodo_referencia) >= 0;
+
+    if (!shouldApply) return car;
+
+    const fipeReferenceValue = liveMatch.valor;
+    const fipeDiffPct =
+      car.price > 0
+        ? Math.round(((car.price - fipeReferenceValue) / fipeReferenceValue) * 1000) / 10
+        : null;
+    const fipeDiffValue = car.price > 0 ? car.price - fipeReferenceValue : null;
+
+    return {
+      ...car,
+      fipeMatch: liveMatch,
+      fipeReferenceValue,
+      fipeDiffPct,
+      fipeDiffValue,
+    };
+  });
 }
 
 export async function updateCarCuration(

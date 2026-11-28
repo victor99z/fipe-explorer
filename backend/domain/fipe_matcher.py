@@ -84,6 +84,7 @@ _COMPOUND_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\br[\s\-]+sport\b"), "rsport"),
     (re.compile(r"\br[\s\-]+dyn(?:amic)?\.?\b"), "rdynamic"),
     (re.compile(r"\btd[\s\-]+(350|380)\b"), r"td\1"),
+    (re.compile(r"\b(200|270)\s+t\.?(?=\s|$|[/(),\-])"), r"\1 turbo"),
     (re.compile(r"\bka\s*\+"), "kaplus"),
     (re.compile(r"\bbl\."), "black"),
     (re.compile(r"\bcabine\s+dupla\b"), "cd"),
@@ -960,7 +961,7 @@ def _score_candidate(
         score += 0.22 * (model_matched / len(model_tokens))
 
     # Trim discrimination penalties (missing ad's trim or introducing an unmentioned trim)
-    score -= min(0.55, 0.18 * unm_item)
+    score -= min(0.65, 0.24 * unm_item)
     score -= min(0.45, 0.14 * unm_cand)
 
     # 3. Engine displacement
@@ -987,7 +988,8 @@ def _score_candidate(
     elif item_specs.is_turbo and not cs.is_turbo:
         score -= 0.38
     elif not item_specs.is_turbo and cs.is_turbo:
-        score -= 0.18
+        # Only apply full penalty when listing explicitly specified an engine size without turbo
+        score -= 0.18 if item_specs.engine_size else 0.05
 
     # 6. Body style (hatch vs sedan, cd vs cs/ce, etc.)
     if item_specs.body_type and cs.body_type:
@@ -1014,6 +1016,9 @@ def _score_candidate(
     if item_specs.fuel and cs.fuel:
         if item_specs.fuel == cs.fuel:
             score += 0.30 if item_specs.fuel in special_fuels else 0.06
+        elif item_specs.fuel == "flex" and cs.fuel == "hybrid":
+            # Mild-hybrid Flex trims (e.g. Fiat T200 Hybrid) are commonly listed simply as Flex
+            score -= 0.08
         elif item_specs.fuel in special_fuels or cs.fuel in special_fuels:
             score -= 0.70
         else:

@@ -232,6 +232,80 @@ class TestFipeMatcher(unittest.TestCase):
         if "a3_16_bogus" in matches:
             self.assertNotEqual(matches["a3_16_bogus"]["codigo_fipe"], "008195-7")
 
+    def test_short_onix_premier_and_mild_hybrid_fiat_and_corolla_flex(self):
+        catalog = _make_catalog(
+            [
+                ("004499-7", "GM - Chevrolet", "ONIX SEDAN Plus 1.0 12V TB Flex Aut.", 2025, "Flex", 87925),
+                ("004504-7", "GM - Chevrolet", "ONIX SED. Plus PREM. 1.0 12V TB Flex Aut", 2025, "Flex", 100008),
+                ("004499-7", "GM - Chevrolet", "ONIX SEDAN Plus 1.0 12V TB Flex Aut.", 2023, "Flex", 73076),
+                ("004504-7", "GM - Chevrolet", "ONIX SED. Plus PREM. 1.0 12V TB Flex Aut", 2023, "Flex", 81405),
+                ("004561-6", "GM - Chevrolet", "ONIX SEDAN Plus 1.0 12V Mec.", 2026, "Flex", 89865),
+                ("004504-7", "GM - Chevrolet", "ONIX SED. Plus PREM. 1.0 12V TB Flex Aut", 2026, "Flex", 113201),
+                ("001568-7", "Fiat", "Fastback 1.0 200 Turbo Flex Aut", 2026, "Flex", 110922),
+                ("001577-6", "Fiat", "Fastback Impetus 200 T. Aut (Hibrído)", 2026, "Flex", 134334),
+                ("002112-1", "Toyota", "Corolla Altis 2.0 Flex 16V Aut.", 2023, "Flex", 142000),
+                ("002182-2", "Toyota", "Corolla Altis 1.8 16V Aut. (Híbrido)", 2023, "Híbrido", 155000),
+            ]
+        )
+
+        items = [
+            {
+                "id": "onix_2025",
+                "brand": "Chevrolet",
+                "model": "Onix",
+                "version": "Sedan Plus Premier 1.0 12V TB Flex Aut. 4P",
+                "year": 2025,
+                "transmission": "Automático",
+                "fuel": "Flex",
+                "title": "Chevrolet Onix Sedan Plus Premier 1.0 12V TB Flex Aut. 4P 2025",
+            },
+            {
+                "id": "onix_2023",
+                "brand": "Chevrolet",
+                "model": "Onix",
+                "version": "Sedan Plus Premier 1.0 12V TB Flex Aut. 4P",
+                "year": 2023,
+                "transmission": "Automático",
+                "fuel": "Flex",
+                "title": "Chevrolet Onix Sedan Plus Premier 1.0 12V TB Flex Aut. 4P 2023",
+            },
+            {
+                "id": "onix_short_2026",
+                "brand": "Chevrolet",
+                "model": "Onix",
+                "version": "Plus Premier 2",
+                "year": 2026,
+                "title": "Chevrolet Onix Plus Premier 2 2026",
+            },
+            {
+                "id": "fastback_impetus_2026",
+                "brand": "Fiat",
+                "model": "Fastback",
+                "version": "Impetus 1.0 200 T. Flex AUT",
+                "year": 2026,
+                "transmission": "Automático",
+                "fuel": "Flex",
+                "title": "Fiat Fastback Impetus 1.0 200 T. Flex AUT 2026",
+            },
+            {
+                "id": "corolla_altis_flex_2023",
+                "brand": "Toyota",
+                "model": "Corolla",
+                "version": "Altis 2.0 Flex Aut.",
+                "year": 2023,
+                "transmission": "Automático",
+                "fuel": "Flex",
+                "title": "Toyota Corolla Altis 2.0 Flex Aut. 2023",
+            },
+        ]
+
+        matches = match_listings_against_catalog(items, catalog)
+        self.assertEqual(matches["onix_2025"]["codigo_fipe"], "004504-7")
+        self.assertEqual(matches["onix_2023"]["codigo_fipe"], "004504-7")
+        self.assertEqual(matches["onix_short_2026"]["codigo_fipe"], "004504-7")
+        self.assertEqual(matches["fastback_impetus_2026"]["codigo_fipe"], "001577-6")
+        self.assertEqual(matches["corolla_altis_flex_2023"]["codigo_fipe"], "002112-1")
+
 
 if __name__ == "__main__":
     unittest.main()

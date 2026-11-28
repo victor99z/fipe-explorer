@@ -4,7 +4,7 @@ import { resolveScraperForListing } from "./pages";
 import type { ExtractedCarListing } from "./pages/base-scraper";
 import { CarrosRepository } from "./repository/carros-repository";
 import { CrawlerRunsRepository } from "./repository/crawler-runs-repository";
-import { backfillUnmatchedCarros } from "./services/fipe-enricher";
+import { backfillUnmatchedCarros, rematchAllCarrosFipe } from "./services/fipe-enricher";
 import { checkListingUrlAvailability } from "./services/listing-availability";
 
 interface CliOptions {
@@ -14,6 +14,7 @@ interface CliOptions {
   cleanOlx: boolean;
   seedOnly: boolean;
   backfillFipe: boolean;
+  rematchFipe: boolean;
   backfillHistory: boolean;
   verifyStale: boolean;
   sampleLimit: number | null;
@@ -41,6 +42,7 @@ function parseCliArgs(argv: string[]): CliOptions {
   const cleanOlx = argv.includes("--clean-olx");
   const seedOnly = argv.includes("--seed-only");
   const backfillFipe = argv.includes("--backfill-fipe");
+  const rematchFipe = argv.includes("--rematch-fipe");
   const backfillHistory = argv.includes("--backfill-history");
   const verifyStale = argv.includes("--verify-stale");
   const allSites = argv.includes("--all-sites");
@@ -55,6 +57,7 @@ function parseCliArgs(argv: string[]): CliOptions {
     cleanOlx,
     seedOnly,
     backfillFipe,
+    rematchFipe,
     backfillHistory,
     verifyStale,
     sampleLimit,
@@ -134,6 +137,7 @@ async function runSingleCrawlCycle(options: CliOptions): Promise<void> {
     cleanOlx,
     seedOnly,
     backfillFipe,
+    rematchFipe,
     backfillHistory,
     verifyStale,
     sampleLimit,
@@ -186,6 +190,13 @@ async function runSingleCrawlCycle(options: CliOptions): Promise<void> {
   if (backfillFipe) {
     const res = await backfillUnmatchedCarros();
     Logger.info(res, "Completed FIPE backfill");
+    await CrawlerRunsRepository.flushLogs();
+    return;
+  }
+
+  if (rematchFipe) {
+    const res = await rematchAllCarrosFipe();
+    Logger.info(res, "Completed FIPE full rematch");
     await CrawlerRunsRepository.flushLogs();
     return;
   }
@@ -376,12 +387,28 @@ async function main(): Promise<void> {
   const intervalHours = (intervalMs / 3_600_000).toFixed(1);
   Logger.info({ intervalHours }, "Car crawler daemon started");
 
+  let bootRematchDone = process.env.FIPE_REMATCH_ON_START === "false";
+
   while (!shuttingDown) {
     if (!hasPocketBaseCredentials()) {
       Logger.warn(
         "Crawler daemon waiting: configure POCKETBASE_EMAIL/POCKETBASE_PASSWORD or POCKETBASE_TOKEN",
       );
     } else {
+      if (!bootRematchDone) {
+        try {
+          await getAdapter().ensureSchema();
+          const rematch = await rematchAllCarrosFipe();
+          if (rematch.datasetAvailable) {
+            bootRematchDone = true;
+          }
+        } catch (err) {
+          Logger.warn(
+            { err: err instanceof Error ? err.message : String(err) },
+            "Boot FIPE rematch skipped",
+          );
+        }
+      }
       try {
         await runSingleCrawlCycle(options);
       } catch (err) {
