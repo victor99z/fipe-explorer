@@ -223,6 +223,119 @@ describe("SqliteAdapter & Repositories integration", () => {
     const logs = await CrawlerRunsRepository.getLatestLogs(10);
     expect(logs.length).toBeGreaterThanOrEqual(1);
   });
+
+  test("blocks hidden, unavailable, and tombstoned refs from crawler re-insertion or reactivation", async () => {
+    const refHidden = "https://sc.olx.com.br/d/carros/civic-hidden-111";
+    const created = await CarrosRepository.create({
+      ref: refHidden,
+      text_description: "Honda Civic EXL 2020",
+      id_listing: "listing-olx-carros",
+      features: {
+        price: 105000,
+        year: 2020,
+        mileage_km: 52000,
+        published_at: "2026-11-20T12:00:00.000Z",
+      },
+    });
+    expect(created.skipped).toBe(false);
+
+    // Mark hidden via repository update (simulating admin hide)
+    await CarrosRepository.update(created.id, { is_hidden: true });
+    expect(await adapter.isRefBlocked(refHidden)).toBe(true);
+
+    // Re-scraping the same ref must skip without changing price or unhiding
+    const rescrapeHidden = await CarrosRepository.create({
+      ref: refHidden,
+      text_description: "Honda Civic EXL 2020 alterado",
+      id_listing: "listing-olx-carros",
+      features: { price: 99000, year: 2020, mileage_km: 53000 },
+    });
+    expect(rescrapeHidden.skipped).toBe(true);
+    const afterHidden = await CarrosRepository.getById(created.id);
+    expect(afterHidden?.isHidden).toBe(true);
+    expect(afterHidden?.price).toBe(105000);
+
+    // Tombstone ref directly in car_blocked_refs (e.g. deleted from carros_temp + blocked)
+    const deletedRef = "https://sc.olx.com.br/d/carros/polo-deleted-222";
+    await CarrosRepository.blockRef(deletedRef, "admin_deleted", "old-id", "admin");
+    const rescrapeBlocked = await CarrosRepository.create({
+      ref: deletedRef,
+      text_description: "VW Polo 2022",
+      id_listing: "listing-olx-carros",
+      features: { price: 78000, year: 2022, mileage_km: 30000 },
+    });
+    expect(rescrapeBlocked.skipped).toBe(true);
+    expect(await adapter.findCarroByRef(deletedRef)).toBeNull();
+  });
+
+  test("preserves earliest published_at across rescrapes and handles unavailable report flow", async () => {
+    const ref = "https://www.webmotors.com.br/comprar/hyundai/creta/2022/777888";
+    const first = await CarrosRepository.create({
+      ref,
+      text_description: "Hyundai Creta Platinum 2022",
+      id_listing: "listing-webmotors-carros",
+      features: {
+        price: 118000,
+        year: 2022,
+        mileage_km: 31000,
+        published_at: "2026-11-15T15:00:00.000Z",
+      },
+    });
+
+    // Later scrape sees a newer date -> earliest published_at stays intact
+    await CarrosRepository.create({
+      ref,
+      text_description: "Hyundai Creta Platinum 2022",
+      id_listing: "listing-webmotors-carros",
+      features: {
+        price: 116500,
+        year: 2022,
+        mileage_km: 31000,
+        published_at: "2026-11-29T10:00:00.000Z",
+      },
+    });
+
+    const row = await CarrosRepository.getById(first.id);
+    expect(row?.publishedAt?.toISOString()).toBe("2026-11-15T15:00:00.000Z");
+
+    // Simulate pending user availability report in SQLite
+    const now = new Date();
+    adapter
+      .getDatabase()
+      .prepare(
+        `INSERT INTO car_availability_reports (
+          carro_id, car_ref, car_title, reason, reporter_user, reporter_fingerprint,
+          dedup_key, status, created, updated
+        ) VALUES (?, ?, ?, 'sold', 'u1', 'fp1', ?, 'pending', ?, ?)`,
+      )
+      .run(first.id, ref, "Hyundai Creta", `${first.id}::u1`, now.toISOString(), now.toISOString());
+
+    const pending = await CarrosRepository.getPendingReports(10);
+    expect(pending).toHaveLength(1);
+    expect(pending[0]?.carRef).toBe(ref);
+
+    if (row) {
+      await CarrosRepository.markListingUnavailable(row, "http_404", now);
+    }
+    const resolved = await CarrosRepository.resolveReportsByRef(
+      ref,
+      "confirmed_unavailable",
+      "http_404",
+      now,
+    );
+    expect(resolved).toBe(1);
+    expect(await CarrosRepository.getPendingReports(10)).toHaveLength(0);
+    expect(await adapter.isRefBlocked(ref)).toBe(true);
+
+    // Crawler must NOT reactivate confirmed unavailable listing
+    const retryCrawl = await CarrosRepository.create({
+      ref,
+      text_description: "Hyundai Creta Platinum 2022",
+      id_listing: "listing-webmotors-carros",
+      features: { price: 116500, year: 2022, mileage_km: 31000 },
+    });
+    expect(retryCrawl.skipped).toBe(true);
+  });
 });
 
 describe("alert-matcher unit tests", () => {
@@ -429,6 +542,8 @@ describe("PocketBaseAdapter unit tests (mocked client)", () => {
       "car_alert_notifications",
       "car_crawler_runs",
       "car_crawler_logs",
+      "car_blocked_refs",
+      "car_availability_reports",
     ]);
     const carrosCol = createdCollections.find((c) => c.name === "carros_temp");
     expect(carrosCol?.indexes?.length).toBeGreaterThanOrEqual(5);

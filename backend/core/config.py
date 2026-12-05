@@ -30,6 +30,13 @@ class Settings:
     # Internal Administrative Secret
     INTERNAL_API_KEY: str = os.getenv("INTERNAL_API_KEY", "fipex-internal-secret-token")
 
+    # Optional PocketBase integration for listing availability reports
+    POCKETBASE_URL: str = os.getenv("POCKETBASE_URL", "").strip().rstrip("/")
+    POCKETBASE_EMAIL: str = os.getenv("POCKETBASE_EMAIL", "").strip()
+    POCKETBASE_PASSWORD: str = os.getenv("POCKETBASE_PASSWORD", "")
+    POCKETBASE_TOKEN: str = os.getenv("POCKETBASE_TOKEN", "").strip()
+    UNAVAILABLE_REPORT_THRESHOLD: int = max(1, int(os.getenv("UNAVAILABLE_REPORT_THRESHOLD", "2")))
+
     def resolve_parquet_file(self) -> str:
         """Finds the enriched or base parquet file from known paths."""
         candidates: List[str] = [

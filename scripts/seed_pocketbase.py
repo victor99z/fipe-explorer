@@ -54,6 +54,8 @@ FIPEX_COLLECTIONS: frozenset[str] = frozenset(
         "car_alert_notifications",
         "car_crawler_runs",
         "car_crawler_logs",
+        "car_blocked_refs",
+        "car_availability_reports",
     }
 )
 

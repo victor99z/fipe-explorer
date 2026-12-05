@@ -9,6 +9,7 @@ import {
   LEGACY_OLX_BLUMENAU_URL,
   LEGACY_OLX_CARS_URL,
   LEGACY_OLX_JOINVILLE_URL,
+  type AvailabilityReportRow,
   type CarAlertNotificationInsert,
   type CarAlertRow,
   type CarroFipePatch,
@@ -36,6 +37,8 @@ export const PB_CAR_COLLECTIONS = {
   USER_CURATION: "user_car_curation",
   ALERTS: "car_alerts",
   ALERT_NOTIFICATIONS: "car_alert_notifications",
+  BLOCKED_REFS: "car_blocked_refs",
+  AVAILABILITY_REPORTS: "car_availability_reports",
 } as const;
 
 const ADMIN_API_RULE = '@request.auth.role = "admin"';
@@ -125,6 +128,11 @@ const CARROS_TEMP_FIELDS: CollectionFieldSpec[] = [
   { name: "price_changes_count", type: "number" },
   { name: "last_price_change_at", type: "date" },
   { name: "listing_status", type: "text" },
+  { name: "published_at", type: "date" },
+  { name: "last_verified_at", type: "date" },
+  { name: "unavailable_reason", type: "text" },
+  { name: "unavailable_at", type: "date" },
+  { name: "unavailable_reports_count", type: "number" },
   ...AUTODATE_FIELDS,
 ];
 
@@ -139,6 +147,8 @@ const CARROS_TEMP_INDEXES: string[] = [
   "CREATE INDEX idx_carros_fipe_code ON carros_temp (fipe_code)",
   "CREATE INDEX idx_carros_mileage ON carros_temp (mileage_km)",
   "CREATE INDEX idx_carros_status_seen ON carros_temp (listing_status, last_seen_at DESC)",
+  "CREATE INDEX idx_carros_published_at ON carros_temp (published_at DESC)",
+  "CREATE INDEX idx_carros_hidden_status ON carros_temp (is_hidden, listing_status, last_seen_at DESC)",
 ];
 
 const CARROS_HISTORY_FIELDS: CollectionFieldSpec[] = [
@@ -217,6 +227,38 @@ const CRAWLER_LOGS_FIELDS: CollectionFieldSpec[] = [
   { name: "context", type: "json" },
   { name: "created_at", type: "date" },
   ...AUTODATE_FIELDS,
+];
+
+const CAR_BLOCKED_REFS_FIELDS: CollectionFieldSpec[] = [
+  { name: "ref", type: "text", required: true },
+  { name: "reason", type: "text" },
+  { name: "carro_id", type: "text" },
+  { name: "created_by", type: "text" },
+  ...AUTODATE_FIELDS,
+];
+
+const CAR_BLOCKED_REFS_INDEXES: string[] = [
+  "CREATE UNIQUE INDEX idx_blocked_refs_unique ON car_blocked_refs (ref)",
+];
+
+const CAR_AVAILABILITY_REPORTS_FIELDS: CollectionFieldSpec[] = [
+  { name: "carro_id", type: "text", required: true },
+  { name: "car_ref", type: "text", required: true },
+  { name: "car_title", type: "text" },
+  { name: "reason", type: "text" },
+  { name: "reporter_user", type: "text" },
+  { name: "reporter_fingerprint", type: "text" },
+  { name: "dedup_key", type: "text", required: true },
+  { name: "status", type: "text" },
+  { name: "verification_result", type: "text" },
+  { name: "verified_at", type: "date" },
+  ...AUTODATE_FIELDS,
+];
+
+const CAR_AVAILABILITY_REPORTS_INDEXES: string[] = [
+  "CREATE UNIQUE INDEX idx_avail_report_dedup ON car_availability_reports (dedup_key)",
+  "CREATE INDEX idx_avail_report_status ON car_availability_reports (status, created DESC)",
+  "CREATE INDEX idx_avail_report_ref ON car_availability_reports (car_ref)",
 ];
 
 const BATCH_CHUNK_SIZE = 40;
@@ -353,6 +395,15 @@ function toCarroRow(record: Record<string, unknown>): CarroRow {
         : 0,
     lastPriceChangeAt: toDate(record.last_price_change_at),
     listingStatus: toStringOrNull(record.listing_status) ?? "active",
+    publishedAt: toDate(record.published_at),
+    lastVerifiedAt: toDate(record.last_verified_at),
+    unavailableReason: toStringOrNull(record.unavailable_reason),
+    unavailableAt: toDate(record.unavailable_at),
+    unavailableReportsCount:
+      typeof record.unavailable_reports_count === "number" &&
+      Number.isFinite(record.unavailable_reports_count)
+        ? record.unavailable_reports_count
+        : 0,
     created: toDate(record.created),
     updated: toDate(record.updated),
   };
@@ -961,6 +1012,32 @@ export class PocketBaseAdapter implements DbAdapter {
     );
     if (!logsReady) this.useFallbackLogs = true;
 
+    await this.ensureCollectionExists(
+      PB_CAR_COLLECTIONS.BLOCKED_REFS,
+      CAR_BLOCKED_REFS_FIELDS,
+      {
+        listRule: ADMIN_API_RULE,
+        viewRule: ADMIN_API_RULE,
+        createRule: ADMIN_API_RULE,
+        updateRule: ADMIN_API_RULE,
+        deleteRule: ADMIN_API_RULE,
+        indexes: CAR_BLOCKED_REFS_INDEXES,
+      },
+    );
+
+    await this.ensureCollectionExists(
+      PB_CAR_COLLECTIONS.AVAILABILITY_REPORTS,
+      CAR_AVAILABILITY_REPORTS_FIELDS,
+      {
+        listRule: ADMIN_API_RULE,
+        viewRule: ADMIN_API_RULE,
+        createRule: "",
+        updateRule: ADMIN_API_RULE,
+        deleteRule: ADMIN_API_RULE,
+        indexes: CAR_AVAILABILITY_REPORTS_INDEXES,
+      },
+    );
+
     try {
       const existing = await this.pb
         .collection(PB_CAR_COLLECTIONS.LISTINGS)
@@ -1059,6 +1136,25 @@ export class PocketBaseAdapter implements DbAdapter {
           }
         : {}),
       listing_status: data.listingStatus ?? "active",
+      ...(data.publishedAt
+        ? { published_at: data.publishedAt.toISOString() }
+        : {}),
+      ...(data.lastVerifiedAt
+        ? { last_verified_at: data.lastVerifiedAt.toISOString() }
+        : {}),
+      ...(data.unavailableReason !== undefined
+        ? { unavailable_reason: data.unavailableReason }
+        : {}),
+      ...(data.unavailableAt !== undefined
+        ? {
+            unavailable_at: data.unavailableAt
+              ? data.unavailableAt.toISOString()
+              : "",
+          }
+        : {}),
+      ...(data.unavailableReportsCount !== undefined
+        ? { unavailable_reports_count: data.unavailableReportsCount }
+        : {}),
     };
 
     if ("ref" in data) {
@@ -1154,6 +1250,20 @@ export class PocketBaseAdapter implements DbAdapter {
     if (data.listingStatus !== undefined) body.listing_status = data.listingStatus;
     if (data.lastSeenAt !== undefined) {
       body.last_seen_at = data.lastSeenAt.toISOString();
+    }
+    if (data.lastVerifiedAt !== undefined) {
+      body.last_verified_at = data.lastVerifiedAt.toISOString();
+    }
+    if (data.unavailableReason !== undefined) {
+      body.unavailable_reason = data.unavailableReason;
+    }
+    if (data.unavailableAt !== undefined) {
+      body.unavailable_at = data.unavailableAt
+        ? data.unavailableAt.toISOString()
+        : "";
+    }
+    if (data.unavailableReportsCount !== undefined) {
+      body.unavailable_reports_count = data.unavailableReportsCount;
     }
     await this.pb.collection(PB_CAR_COLLECTIONS.CARROS).update(id, body);
   }
@@ -1431,20 +1541,81 @@ export class PocketBaseAdapter implements DbAdapter {
     idListing?: string,
   ): Promise<CarroRow[]> {
     await this.ensureAuth();
+    const cutoffIso = seenBefore.toISOString();
+    const statusClause = 'is_hidden != true && (listing_status = "" || listing_status = "active")';
     const baseFilter = idListing
-      ? this.pb.filter(
-          '(listing_status = "" || listing_status = "active") && id_listing = {:lid}',
-          { lid: idListing },
-        )
-      : '(listing_status = "" || listing_status = "active")';
+      ? this.pb.filter(`${statusClause} && id_listing = {:lid}`, { lid: idListing })
+      : statusClause;
+    const cutoffFilter = this.pb.filter(
+      `${baseFilter} && (last_seen_at = "" || last_seen_at < {:cutoff})`,
+      { cutoff: cutoffIso },
+    );
 
     const perPage = Math.min(Math.max(limit * 2, 100), 500);
-    const res = await this.pb
-      .collection(PB_CAR_COLLECTIONS.CARROS)
-      .getList<Record<string, unknown>>(1, perPage, {
-        filter: baseFilter,
-        sort: "last_seen_at,updated",
-      });
+    let res: { items: Array<Record<string, unknown>> };
+    try {
+      res = await this.pb
+        .collection(PB_CAR_COLLECTIONS.CARROS)
+        .getList<Record<string, unknown>>(1, perPage, {
+          filter: cutoffFilter,
+          sort: "last_verified_at,last_seen_at,updated",
+        });
+    } catch (err) {
+      if (getHttpStatus(err) === 400) {
+        res = await this.pb
+          .collection(PB_CAR_COLLECTIONS.CARROS)
+          .getList<Record<string, unknown>>(1, perPage, {
+            filter: baseFilter,
+            sort: "last_seen_at,updated",
+          });
+      } else {
+        throw err;
+      }
+    }
+
+    const cutoffMs = seenBefore.getTime();
+    return res.items
+      .map(toCarroRow)
+      .filter((row) => {
+        const refTime =
+          row.lastVerifiedAt ?? row.lastSeenAt ?? row.updated ?? row.created;
+        return refTime ? refTime.getTime() < cutoffMs : true;
+      })
+      .slice(0, limit);
+  }
+
+  async getActiveCarrosPastHardTtl(
+    seenBefore: Date,
+    limit: number,
+  ): Promise<CarroRow[]> {
+    await this.ensureAuth();
+    const cutoffIso = seenBefore.toISOString();
+    const baseFilter = 'is_hidden != true && (listing_status = "" || listing_status = "active")';
+    const cutoffFilter = this.pb.filter(
+      `${baseFilter} && (last_seen_at = "" || last_seen_at < {:cutoff})`,
+      { cutoff: cutoffIso },
+    );
+    const perPage = Math.min(Math.max(limit, 100), 500);
+    let res: { items: Array<Record<string, unknown>> };
+    try {
+      res = await this.pb
+        .collection(PB_CAR_COLLECTIONS.CARROS)
+        .getList<Record<string, unknown>>(1, perPage, {
+          filter: cutoffFilter,
+          sort: "last_seen_at,updated",
+        });
+    } catch (err) {
+      if (getHttpStatus(err) === 400) {
+        res = await this.pb
+          .collection(PB_CAR_COLLECTIONS.CARROS)
+          .getList<Record<string, unknown>>(1, perPage, {
+            filter: baseFilter,
+            sort: "last_seen_at,updated",
+          });
+      } else {
+        throw err;
+      }
+    }
 
     const cutoffMs = seenBefore.getTime();
     return res.items
@@ -1454,6 +1625,199 @@ export class PocketBaseAdapter implements DbAdapter {
         return seenAt ? seenAt.getTime() < cutoffMs : true;
       })
       .slice(0, limit);
+  }
+
+  async isRefBlocked(ref: string): Promise<boolean> {
+    await this.ensureAuth();
+    const clean = ref.trim();
+    if (!clean) return false;
+
+    try {
+      await this.pb
+        .collection(PB_CAR_COLLECTIONS.BLOCKED_REFS)
+        .getFirstListItem<{ id: string }>(
+          this.pb.filter("ref = {:ref}", { ref: clean }),
+          { fields: "id" },
+        );
+      return true;
+    } catch (err) {
+      if (!isNotFoundError(err) && !isMissingCollectionError(err)) throw err;
+    }
+
+    try {
+      await this.pb
+        .collection(PB_CAR_COLLECTIONS.CARROS)
+        .getFirstListItem<{ id: string }>(
+          this.pb.filter(
+            'ref = {:ref} && (is_hidden = true || listing_status = "hidden" || listing_status = "unavailable" || listing_status = "sold" || listing_status = "removed")',
+            { ref: clean },
+          ),
+          { fields: "id" },
+        );
+      return true;
+    } catch (err) {
+      if (isNotFoundError(err)) return false;
+      throw err;
+    }
+  }
+
+  async getBlockedRefs(): Promise<string[]> {
+    await this.ensureAuth();
+    const set = new Set<string>();
+
+    try {
+      const blocked = await this.pb
+        .collection(PB_CAR_COLLECTIONS.BLOCKED_REFS)
+        .getFullList<{ ref?: string }>({ fields: "ref" });
+      for (const r of blocked) {
+        if (typeof r.ref === "string" && r.ref.trim()) set.add(r.ref.trim());
+      }
+    } catch (err) {
+      if (!isMissingCollectionError(err)) throw err;
+    }
+
+    try {
+      const carros = await this.pb
+        .collection(PB_CAR_COLLECTIONS.CARROS)
+        .getFullList<{ ref?: string }>({
+          filter:
+            'is_hidden = true || listing_status = "hidden" || listing_status = "unavailable" || listing_status = "sold" || listing_status = "removed"',
+          fields: "ref",
+        });
+      for (const c of carros) {
+        if (typeof c.ref === "string" && c.ref.trim()) set.add(c.ref.trim());
+      }
+    } catch {
+      // Non-critical fallback
+    }
+
+    return [...set];
+  }
+
+  async blockRef(
+    ref: string,
+    reason: string,
+    carroId = "",
+    createdBy = "crawler",
+  ): Promise<void> {
+    await this.ensureAuth();
+    const clean = ref.trim();
+    if (!clean) return;
+    try {
+      await this.pb.collection(PB_CAR_COLLECTIONS.BLOCKED_REFS).create({
+        ref: clean,
+        reason,
+        carro_id: carroId,
+        created_by: createdBy,
+      });
+    } catch (err) {
+      const status = getHttpStatus(err);
+      if (status === 400 || isMissingCollectionError(err)) {
+        // Unique index conflict or missing remote collection -> safe no-op
+        return;
+      }
+      throw err;
+    }
+  }
+
+  async unblockRef(ref: string): Promise<void> {
+    await this.ensureAuth();
+    const clean = ref.trim();
+    if (!clean) return;
+    try {
+      const records = await this.pb
+        .collection(PB_CAR_COLLECTIONS.BLOCKED_REFS)
+        .getFullList<{ id: string }>({
+          filter: this.pb.filter("ref = {:ref}", { ref: clean }),
+          fields: "id",
+        });
+      for (const rec of records) {
+        await this.pb.collection(PB_CAR_COLLECTIONS.BLOCKED_REFS).delete(rec.id);
+      }
+    } catch (err) {
+      if (isMissingCollectionError(err)) return;
+      throw err;
+    }
+  }
+
+  async getPendingAvailabilityReports(limit: number): Promise<AvailabilityReportRow[]> {
+    await this.ensureAuth();
+    try {
+      const res = await this.pb
+        .collection(PB_CAR_COLLECTIONS.AVAILABILITY_REPORTS)
+        .getList<Record<string, unknown>>(1, limit, {
+          filter: 'status = "pending" || status = ""',
+          sort: "created",
+        });
+      return res.items.map((r) => ({
+        id: String(r.id),
+        carroId: String(r.carro_id ?? ""),
+        carRef: String(r.car_ref ?? ""),
+        carTitle: String(r.car_title ?? ""),
+        reason: String(r.reason ?? ""),
+        reporterUser: String(r.reporter_user ?? ""),
+        dedupKey: String(r.dedup_key ?? ""),
+        status: String(r.status ?? "pending"),
+        verificationResult: String(r.verification_result ?? ""),
+        verifiedAt: toDate(r.verified_at),
+        created: toDate(r.created) ?? new Date(),
+      }));
+    } catch (err) {
+      if (isMissingCollectionError(err)) return [];
+      throw err;
+    }
+  }
+
+  async resolveAvailabilityReportsByRef(
+    ref: string,
+    status: string,
+    verificationResult: string,
+    verifiedAt: Date,
+  ): Promise<number> {
+    await this.ensureAuth();
+    try {
+      const records = await this.pb
+        .collection(PB_CAR_COLLECTIONS.AVAILABILITY_REPORTS)
+        .getFullList<{ id: string }>({
+          filter: this.pb.filter(
+            'car_ref = {:ref} && (status = "pending" || status = "")',
+            { ref },
+          ),
+          fields: "id",
+        });
+      let updated = 0;
+      for (const rec of records) {
+        await this.pb
+          .collection(PB_CAR_COLLECTIONS.AVAILABILITY_REPORTS)
+          .update(rec.id, {
+            status,
+            verification_result: verificationResult,
+            verified_at: verifiedAt.toISOString(),
+          });
+        updated++;
+      }
+      return updated;
+    } catch (err) {
+      if (isMissingCollectionError(err)) return 0;
+      throw err;
+    }
+  }
+
+  async countAvailabilityReportsForCarro(carroId: string): Promise<number> {
+    await this.ensureAuth();
+    if (!carroId) return 0;
+    try {
+      const res = await this.pb
+        .collection(PB_CAR_COLLECTIONS.AVAILABILITY_REPORTS)
+        .getList(1, 1, {
+          filter: this.pb.filter("carro_id = {:cid}", { cid: carroId }),
+          fields: "id",
+        });
+      return res.totalItems;
+    } catch (err) {
+      if (isMissingCollectionError(err)) return 0;
+      throw err;
+    }
   }
 
   async deleteCarro(id: string): Promise<void> {

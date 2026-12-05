@@ -1,15 +1,19 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
+  Ban,
   BellPlus,
+  Calendar,
   Car,
   ChevronLeft,
   ChevronRight,
+  Clock,
   ExternalLink,
   EyeOff,
   Fuel,
   Gauge,
   Heart,
   History,
+  Loader2,
   MapPin,
   RefreshCw,
   RotateCcw,
@@ -18,6 +22,7 @@ import {
   SlidersHorizontal,
   TrendingDown,
   TrendingUp,
+  X,
 } from 'lucide-react';
 import {
   applyCarImageFallback,
@@ -27,16 +32,26 @@ import {
   fetchCarFacetsAndStats,
   fetchPagedCarListings,
   isRequestAbortError,
+  setCarGlobalHidden,
+  submitUnavailableReport,
   updateCarCuration,
   type CarFacetsAndStats,
   type CarListingItem,
   type SortMode,
+  type UnavailableReason,
   type VisibilityMode,
 } from '../../services/pocketbase';
 import { useAuth } from '../../contexts/AuthContext';
 import type { CarAlertInput } from '../../services/alerts';
-import { formatBRL, formatPct } from '../../lib/formatters';
+import {
+  formatBRL,
+  formatDateShortBR,
+  formatPct,
+  formatPublishedRelativeBR,
+  getDaysSinceIso,
+} from '../../lib/formatters';
 import CustomDropdown from '../ui/custom-dropdown';
+import { NativeDialog } from '../ui/NativeDialog';
 import { CarListingModal } from './CarListingModal';
 import {
   FILTER_DEBOUNCE_MS,
@@ -107,7 +122,7 @@ export default function JoinvilleCarsView({
   onCreateAlert,
   onInspectModelHistory,
 }: JoinvilleCarsViewProps) {
-  const { pb, user, curationMap, setCurationMap } = useAuth();
+  const { pb, user, isAdmin, curationMap, setCurationMap } = useAuth();
   const userId = user?.profileUserId ?? '';
 
   const searchInputId = useId();
@@ -117,6 +132,7 @@ export default function JoinvilleCarsView({
   const maxYearId = useId();
   const maxKmId = useId();
   const neighborhoodId = useId();
+  const reportTitleId = useId();
 
   const resultsTopRef = useRef<HTMLDivElement>(null);
   const requestSeqRef = useRef(0);
@@ -132,6 +148,9 @@ export default function JoinvilleCarsView({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [selectedCar, setSelectedCar] = useState<CarListingItem | null>(null);
+  const [reportTarget, setReportTarget] = useState<CarListingItem | null>(null);
+  const [reportReason, setReportReason] = useState<UnavailableReason>('sold');
+  const [submittingReport, setSubmittingReport] = useState(false);
 
   const favCount = useMemo(
     () => Object.values(curationMap).filter((p) => p.favorite && !p.hidden).length,
@@ -449,6 +468,7 @@ export default function JoinvilleCarsView({
         visibilityMode,
         sortBy,
         userId: userId || undefined,
+        isAdmin,
         curationMap,
       },
       controller.signal,
@@ -509,6 +529,7 @@ export default function JoinvilleCarsView({
     sortBy,
     refreshTick,
     userId,
+    isAdmin,
     curationMap,
   ]);
 
@@ -594,18 +615,110 @@ export default function JoinvilleCarsView({
 
   async function handleToggleHidden(car: CarListingItem) {
     const nextHidden = !car.hidden;
-    const nextPref = await updateCarCuration(pb, car, { hidden: nextHidden }, userId || undefined);
+    const nextPref = isAdmin
+      ? await setCarGlobalHidden(pb, car, nextHidden, userId || undefined)
+      : await updateCarCuration(pb, car, { hidden: nextHidden }, userId || undefined);
     setCurationMap((prev) => ({ ...prev, [car.id]: nextPref }));
-    setCarros((prev) =>
-      prev.map((c) => (c.id === car.id ? { ...c, hidden: nextHidden } : c)),
-    );
+    if (visibilityMode === 'active' && nextHidden) {
+      setCarros((prev) => prev.filter((c) => c.id !== car.id));
+    } else if (visibilityMode === 'hidden' && !nextHidden) {
+      setCarros((prev) => prev.filter((c) => c.id !== car.id));
+    } else {
+      setCarros((prev) =>
+        prev.map((c) =>
+          c.id === car.id
+            ? {
+                ...c,
+                hidden: nextHidden,
+                ...(isAdmin
+                  ? {
+                      globallyHidden: nextHidden,
+                      listingStatus: nextHidden ? 'hidden' : 'active',
+                    }
+                  : {}),
+              }
+            : c,
+        ),
+      );
+    }
     setSelectedCar((cur) =>
-      cur?.id === car.id ? { ...cur, hidden: nextHidden } : cur,
+      cur?.id === car.id
+        ? {
+            ...cur,
+            hidden: nextHidden,
+            ...(isAdmin
+              ? {
+                  globallyHidden: nextHidden,
+                  listingStatus: nextHidden ? 'hidden' : 'active',
+                }
+              : {}),
+          }
+        : cur,
     );
     if (visibilityMode !== 'all') {
       setRefreshTick((t) => t + 1);
     }
-    showNotice(nextHidden ? 'Anúncio ocultado.' : 'Anúncio restaurado.');
+    if (isAdmin) {
+      showNotice(
+        nextHidden
+          ? 'Anúncio ocultado globalmente e bloqueado no crawler.'
+          : 'Anúncio restaurado e desbloqueado no crawler.',
+      );
+    } else {
+      showNotice(nextHidden ? 'Anúncio ocultado.' : 'Anúncio restaurado.');
+    }
+  }
+
+  function handleOpenReportUnavailable(car: CarListingItem) {
+    setReportTarget(car);
+    setReportReason('sold');
+  }
+
+  async function handleConfirmUnavailableReport() {
+    if (!reportTarget) return;
+    const target = reportTarget;
+    setSubmittingReport(true);
+    try {
+      const res = await submitUnavailableReport(pb, target, reportReason, {
+        isAdmin,
+        userId: userId || undefined,
+      });
+      if (res.hiddenForUser) {
+        setCurationMap((prev) => ({
+          ...prev,
+          [target.id]: {
+            ...prev[target.id],
+            favorite: target.favorite,
+            notes: target.notes,
+            hidden: true,
+            ref: target.ref,
+          },
+        }));
+      }
+      if (visibilityMode !== 'all') {
+        setCarros((prev) => prev.filter((c) => c.id !== target.id));
+      } else {
+        setCarros((prev) =>
+          prev.map((c) =>
+            c.id === target.id
+              ? {
+                  ...c,
+                  listingStatus: reportReason === 'sold' ? 'sold' : 'unavailable',
+                  hidden: res.hiddenForUser ? true : c.hidden,
+                }
+              : c,
+          ),
+        );
+      }
+      setSelectedCar((cur) => (cur?.id === target.id ? null : cur));
+      setReportTarget(null);
+      setRefreshTick((t) => t + 1);
+      showNotice(res.message);
+    } catch {
+      showNotice('Não foi possível registrar o aviso agora. Tente novamente em instantes.');
+    } finally {
+      setSubmittingReport(false);
+    }
   }
 
   async function handleSaveNotes(car: CarListingItem, notes: string) {
@@ -1358,6 +1471,7 @@ export default function JoinvilleCarsView({
               options={[
                 ...(fipeContext ? [{ value: 'relevance', label: 'Mais compatíveis' }] : []),
                 { value: 'newest', label: 'Mais recentes' },
+                { value: 'published_desc', label: 'Data do anúncio (mais novos)' },
                 { value: 'fipe_discount_desc', label: 'Maior desconto vs FIPE' },
                 { value: 'price_asc', label: 'Menor preço' },
                 { value: 'price_desc', label: 'Maior preço' },
@@ -1513,6 +1627,34 @@ export default function JoinvilleCarsView({
                           {[car.neighborhood, car.city, car.state].filter(Boolean).join(', ') || 'Joinville, SC'}
                         </span>
                       </p>
+
+                      {(() => {
+                        const daysSinceVerify = getDaysSinceIso(car.lastVerifiedAt || car.lastSeenAt);
+                        return (
+                          <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px] text-[#707070] dark:text-[#a1a1aa] tabular-nums">
+                            {car.publishedAt ? (
+                              <span className="inline-flex items-center gap-1 min-w-0">
+                                <Calendar className="w-3 h-3 text-[#3ecf8e] shrink-0" aria-hidden="true" />
+                                <span className="truncate">
+                                  Anunciado em {formatDateShortBR(car.publishedAt)} ({formatPublishedRelativeBR(car.publishedAt)})
+                                </span>
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 min-w-0">
+                                <Clock className="w-3 h-3 shrink-0 opacity-75" aria-hidden="true" />
+                                <span className="truncate">
+                                  Coletado em {formatDateShortBR(car.firstSeenAt)}
+                                </span>
+                              </span>
+                            )}
+                            {car.listingStatus === 'active' && daysSinceVerify !== null && daysSinceVerify >= 3 && (
+                              <span className="inline-flex items-center h-4 px-1.5 rounded-[3px] text-[10px] font-medium bg-amber-500/10 text-amber-700 dark:text-amber-300 border border-amber-500/30 shrink-0">
+                                Sem verificação há {daysSinceVerify}d
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </div>
 
                     <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-[#ededed] dark:border-[#27272a]">
@@ -1537,6 +1679,15 @@ export default function JoinvilleCarsView({
                         <button
                           type="button"
                           aria-label={car.hidden ? 'Restaurar anúncio' : 'Ocultar anúncio'}
+                          title={
+                            isAdmin
+                              ? car.hidden
+                                ? 'Restaurar anúncio no crawler'
+                                : 'Ocultar globalmente e bloquear no crawler'
+                              : car.hidden
+                                ? 'Restaurar anúncio'
+                                : 'Ocultar anúncio'
+                          }
                           aria-pressed={car.hidden}
                           onClick={(e) => {
                             e.stopPropagation();
@@ -1550,6 +1701,21 @@ export default function JoinvilleCarsView({
                         >
                           <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
                         </button>
+
+                        {car.listingStatus === 'active' && (
+                          <button
+                            type="button"
+                            aria-label={`Informar que ${car.title} não está mais disponível`}
+                            title="Informar anúncio indisponível"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleOpenReportUnavailable(car);
+                            }}
+                            className="h-8 w-8 inline-flex items-center justify-center rounded-[6px] border border-[#dfdfdf] dark:border-[#27272a] bg-[#fafafa] dark:bg-[#121212] text-[#707070] dark:text-[#a1a1aa] hover:border-rose-500/40 hover:text-rose-600 dark:hover:text-rose-300 cursor-pointer"
+                          >
+                            <Ban className="w-3.5 h-3.5" aria-hidden="true" />
+                          </button>
+                        )}
                       </div>
 
                       <a
@@ -1605,10 +1771,107 @@ export default function JoinvilleCarsView({
         onClose={() => setSelectedCar(null)}
         onToggleFavorite={handleToggleFavorite}
         onToggleHidden={handleToggleHidden}
+        onReportUnavailable={handleOpenReportUnavailable}
         onSaveNotes={handleSaveNotes}
         onInspectModelHistory={onInspectModelHistory}
         onCreateAlert={onCreateAlert}
       />
+
+      <NativeDialog
+        open={Boolean(reportTarget)}
+        onClose={() => {
+          if (!submittingReport) setReportTarget(null);
+        }}
+        ariaLabelledBy={reportTitleId}
+      >
+        <div className="w-full sm:w-[440px] rounded-xl border border-[#dfdfdf] dark:border-[#27272a] bg-[#ffffff] dark:bg-[#18181b] shadow-2xl overflow-hidden flex flex-col">
+          <div className="flex items-center justify-between gap-3 px-5 py-3.5 border-b border-[#ededed] dark:border-[#27272a] bg-[#fafafa] dark:bg-[#171717]">
+            <div className="flex items-center gap-2 min-w-0">
+              <Ban className="w-4 h-4 text-rose-500 shrink-0" aria-hidden="true" />
+              <h2 id={reportTitleId} className="text-sm font-semibold text-[#171717] dark:text-[#ededed] truncate">
+                Informar anúncio indisponível
+              </h2>
+            </div>
+            <button
+              type="button"
+              disabled={submittingReport}
+              onClick={() => setReportTarget(null)}
+              aria-label="Fechar"
+              className="h-7 w-7 inline-flex items-center justify-center rounded-[5px] border border-[#dfdfdf] dark:border-[#27272a] text-[#707070] dark:text-[#a1a1aa] cursor-pointer disabled:opacity-50"
+            >
+              <X className="w-4 h-4" aria-hidden="true" />
+            </button>
+          </div>
+
+          <div className="p-5 space-y-4">
+            <div className="space-y-1">
+              <p className="text-xs font-medium text-[#171717] dark:text-[#ededed] line-clamp-2">
+                {reportTarget?.title}
+              </p>
+              <p className="text-[11px] text-[#707070] dark:text-[#a1a1aa] leading-relaxed">
+                {isAdmin
+                  ? 'Como administrador, este anúncio será marcado como indisponível imediatamente e bloqueado para não voltar no crawler.'
+                  : 'Verificaremos a URL do anúncio em tempo real. Se não estiver mais no portal, ele será removido imediatamente.'}
+              </p>
+            </div>
+
+            <div className="space-y-2">
+              <span className="block text-[11px] font-medium uppercase tracking-wider text-[#707070] dark:text-[#a1a1aa]">
+                Motivo
+              </span>
+              <div className="flex flex-wrap gap-1.5" role="group" aria-label="Motivo da indisponibilidade">
+                {(
+                  [
+                    { value: 'sold', label: 'Vendido / Removido' },
+                    { value: 'broken_link', label: 'Link quebrado (404)' },
+                    { value: 'invalid', label: 'Anúncio inválido' },
+                  ] as Array<{ value: UnavailableReason; label: string }>
+                ).map((opt) => {
+                  const active = reportReason === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => setReportReason(opt.value)}
+                      className={`h-8 px-3 rounded-[6px] border text-xs font-medium transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/40'
+                          : 'bg-[#fafafa] dark:bg-[#121212] text-[#707070] dark:text-[#a1a1aa] border-[#dfdfdf] dark:border-[#27272a]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-[#ededed] dark:border-[#27272a]">
+              <button
+                type="button"
+                autoFocus
+                disabled={submittingReport}
+                onClick={() => setReportTarget(null)}
+                className="h-8 px-3 rounded-[6px] border border-[#dfdfdf] dark:border-[#27272a] bg-[#ffffff] dark:bg-[#121212] text-xs font-medium text-[#171717] dark:text-[#ededed] cursor-pointer disabled:opacity-50"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={submittingReport}
+                onClick={() => void handleConfirmUnavailableReport()}
+                className="h-8 inline-flex items-center gap-1.5 px-3.5 rounded-[6px] bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+              >
+                {submittingReport && (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                )}
+                <span>{submittingReport ? 'Verificando...' : 'Confirmar indisponível'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </NativeDialog>
     </div>
   );
 }

@@ -9,6 +9,7 @@ import {
   LEGACY_OLX_BLUMENAU_URL,
   LEGACY_OLX_CARS_URL,
   LEGACY_OLX_JOINVILLE_URL,
+  type AvailabilityReportRow,
   type CarAlertNotificationInsert,
   type CarAlertRow,
   type CarroFipePatch,
@@ -95,6 +96,17 @@ function mapCarroRow(row: Record<string, unknown>): CarroRow {
     lastPriceChangeAt: toDateOrNull(row.last_price_change_at),
     listingStatus:
       typeof row.listing_status === "string" ? row.listing_status : "active",
+    publishedAt: toDateOrNull(row.published_at),
+    lastVerifiedAt: toDateOrNull(row.last_verified_at),
+    unavailableReason:
+      typeof row.unavailable_reason === "string" && row.unavailable_reason
+        ? row.unavailable_reason
+        : null,
+    unavailableAt: toDateOrNull(row.unavailable_at),
+    unavailableReportsCount:
+      typeof row.unavailable_reports_count === "number"
+        ? row.unavailable_reports_count
+        : 0,
     created: toDateOrNull(row.created),
     updated: toDateOrNull(row.updated),
   };
@@ -292,10 +304,59 @@ export class SqliteAdapter implements DbAdapter {
         price_changes_count INTEGER NOT NULL DEFAULT 0,
         last_price_change_at TEXT,
         listing_status TEXT NOT NULL DEFAULT 'active',
+        published_at TEXT,
+        last_verified_at TEXT,
+        unavailable_reason TEXT DEFAULT '',
+        unavailable_at TEXT,
+        unavailable_reports_count INTEGER NOT NULL DEFAULT 0,
         created TEXT,
         updated TEXT
       );
     `);
+
+    const ensureCarrosColumn = (col: string, defSql: string) => {
+      const cols = this.db.prepare("PRAGMA table_info(carros_temp)").all() as Array<{ name: string }>;
+      if (!cols.some((c) => c.name === col)) {
+        this.db.run(`ALTER TABLE carros_temp ADD COLUMN ${col} ${defSql}`);
+      }
+    };
+    ensureCarrosColumn("published_at", "TEXT");
+    ensureCarrosColumn("last_verified_at", "TEXT");
+    ensureCarrosColumn("unavailable_reason", "TEXT DEFAULT ''");
+    ensureCarrosColumn("unavailable_at", "TEXT");
+    ensureCarrosColumn("unavailable_reports_count", "INTEGER NOT NULL DEFAULT 0");
+
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS car_blocked_refs (
+        ref TEXT PRIMARY KEY,
+        reason TEXT DEFAULT '',
+        carro_id TEXT DEFAULT '',
+        created_by TEXT DEFAULT '',
+        created TEXT,
+        updated TEXT
+      );
+    `);
+
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS car_availability_reports (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        carro_id TEXT NOT NULL,
+        car_ref TEXT NOT NULL,
+        car_title TEXT DEFAULT '',
+        reason TEXT DEFAULT '',
+        reporter_user TEXT DEFAULT '',
+        reporter_fingerprint TEXT DEFAULT '',
+        dedup_key TEXT NOT NULL UNIQUE,
+        status TEXT NOT NULL DEFAULT 'pending',
+        verification_result TEXT DEFAULT '',
+        verified_at TEXT,
+        created TEXT,
+        updated TEXT
+      );
+    `);
+    this.db.run(
+      "CREATE INDEX IF NOT EXISTS idx_avail_report_status ON car_availability_reports (status, created DESC);",
+    );
 
     this.db.run(`
       CREATE TABLE IF NOT EXISTS carros_history (
@@ -494,8 +555,9 @@ export class SqliteAdapter implements DbAdapter {
           is_favorite, is_hidden, notes,
           first_seen_at, last_seen_at, initial_price, lowest_price, highest_price,
           price_changes_count, last_price_change_at, listing_status,
+          published_at, last_verified_at, unavailable_reason, unavailable_at, unavailable_reports_count,
           created, updated
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         data.id,
@@ -536,6 +598,11 @@ export class SqliteAdapter implements DbAdapter {
         data.priceChangesCount ?? 0,
         data.lastPriceChangeAt ? data.lastPriceChangeAt.toISOString() : null,
         data.listingStatus ?? "active",
+        data.publishedAt ? data.publishedAt.toISOString() : null,
+        data.lastVerifiedAt ? data.lastVerifiedAt.toISOString() : null,
+        data.unavailableReason ?? "",
+        data.unavailableAt ? data.unavailableAt.toISOString() : null,
+        data.unavailableReportsCount ?? 0,
         data.created.toISOString(),
         data.updated.toISOString(),
       );
@@ -559,6 +626,11 @@ export class SqliteAdapter implements DbAdapter {
           price_changes_count = COALESCE(?, price_changes_count),
           last_price_change_at = COALESCE(?, last_price_change_at),
           listing_status = COALESCE(?, listing_status),
+          published_at = COALESCE(?, published_at),
+          last_verified_at = COALESCE(?, last_verified_at),
+          unavailable_reason = COALESCE(?, unavailable_reason),
+          unavailable_at = COALESCE(?, unavailable_at),
+          unavailable_reports_count = COALESCE(?, unavailable_reports_count),
           updated = ?
         WHERE id = ?`,
       )
@@ -599,6 +671,11 @@ export class SqliteAdapter implements DbAdapter {
         data.priceChangesCount ?? null,
         data.lastPriceChangeAt ? data.lastPriceChangeAt.toISOString() : null,
         data.listingStatus ?? "active",
+        data.publishedAt ? data.publishedAt.toISOString() : null,
+        data.lastVerifiedAt ? data.lastVerifiedAt.toISOString() : null,
+        data.unavailableReason ?? null,
+        data.unavailableAt ? data.unavailableAt.toISOString() : null,
+        data.unavailableReportsCount ?? null,
         data.updated.toISOString(),
         id,
       );
@@ -681,15 +758,17 @@ export class SqliteAdapter implements DbAdapter {
     const cutoff = seenBefore.toISOString();
     const sql = idListing
       ? `SELECT * FROM carros_temp
-         WHERE (listing_status = '' OR listing_status = 'active')
+         WHERE is_hidden = 0
+           AND (listing_status = '' OR listing_status = 'active')
            AND id_listing = ?
-           AND COALESCE(last_seen_at, updated, created) < ?
-         ORDER BY COALESCE(last_seen_at, updated, created) ASC
+           AND COALESCE(last_verified_at, last_seen_at, updated, created) < ?
+         ORDER BY COALESCE(last_verified_at, last_seen_at, updated, created) ASC
          LIMIT ?`
       : `SELECT * FROM carros_temp
-         WHERE (listing_status = '' OR listing_status = 'active')
-           AND COALESCE(last_seen_at, updated, created) < ?
-         ORDER BY COALESCE(last_seen_at, updated, created) ASC
+         WHERE is_hidden = 0
+           AND (listing_status = '' OR listing_status = 'active')
+           AND COALESCE(last_verified_at, last_seen_at, updated, created) < ?
+         ORDER BY COALESCE(last_verified_at, last_seen_at, updated, created) ASC
          LIMIT ?`;
     const rows = (
       idListing
@@ -697,6 +776,138 @@ export class SqliteAdapter implements DbAdapter {
         : this.db.prepare(sql).all(cutoff, limit)
     ) as Record<string, unknown>[];
     return rows.map(mapCarroRow);
+  }
+
+  async getActiveCarrosPastHardTtl(
+    seenBefore: Date,
+    limit: number,
+  ): Promise<CarroRow[]> {
+    const cutoff = seenBefore.toISOString();
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM carros_temp
+         WHERE is_hidden = 0
+           AND (listing_status = '' OR listing_status = 'active')
+           AND COALESCE(last_seen_at, updated, created) < ?
+         ORDER BY COALESCE(last_seen_at, updated, created) ASC
+         LIMIT ?`,
+      )
+      .all(cutoff, limit) as Record<string, unknown>[];
+    return rows.map(mapCarroRow);
+  }
+
+  async isRefBlocked(ref: string): Promise<boolean> {
+    const clean = ref.trim();
+    if (!clean) return false;
+    const blocked = this.db
+      .prepare("SELECT ref FROM car_blocked_refs WHERE ref = ? LIMIT 1")
+      .get(clean) as { ref: string } | null;
+    if (blocked) return true;
+    const hiddenRow = this.db
+      .prepare(
+        `SELECT id FROM carros_temp
+         WHERE ref = ?
+           AND (is_hidden = 1 OR listing_status IN ('hidden', 'unavailable', 'sold', 'removed'))
+         LIMIT 1`,
+      )
+      .get(clean) as { id: string } | null;
+    return Boolean(hiddenRow);
+  }
+
+  async getBlockedRefs(): Promise<string[]> {
+    const blockedRows = this.db
+      .prepare("SELECT ref FROM car_blocked_refs")
+      .all() as Array<{ ref: string }>;
+    const carroRows = this.db
+      .prepare(
+        `SELECT ref FROM carros_temp
+         WHERE is_hidden = 1
+            OR listing_status IN ('hidden', 'unavailable', 'sold', 'removed')`,
+      )
+      .all() as Array<{ ref: string }>;
+    const set = new Set<string>();
+    for (const r of blockedRows) {
+      if (r.ref?.trim()) set.add(r.ref.trim());
+    }
+    for (const r of carroRows) {
+      if (r.ref?.trim()) set.add(r.ref.trim());
+    }
+    return [...set];
+  }
+
+  async blockRef(
+    ref: string,
+    reason: string,
+    carroId = "",
+    createdBy = "crawler",
+  ): Promise<void> {
+    const clean = ref.trim();
+    if (!clean) return;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO car_blocked_refs (ref, reason, carro_id, created_by, created, updated)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(ref) DO UPDATE SET
+           reason = excluded.reason,
+           carro_id = CASE WHEN excluded.carro_id != '' THEN excluded.carro_id ELSE car_blocked_refs.carro_id END,
+           updated = excluded.updated`,
+      )
+      .run(clean, reason, carroId, createdBy, now, now);
+  }
+
+  async unblockRef(ref: string): Promise<void> {
+    const clean = ref.trim();
+    if (!clean) return;
+    this.db.prepare("DELETE FROM car_blocked_refs WHERE ref = ?").run(clean);
+  }
+
+  async getPendingAvailabilityReports(limit: number): Promise<AvailabilityReportRow[]> {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM car_availability_reports
+         WHERE status = 'pending'
+         ORDER BY created ASC, id ASC
+         LIMIT ?`,
+      )
+      .all(limit) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      carroId: String(r.carro_id ?? ""),
+      carRef: String(r.car_ref ?? ""),
+      carTitle: String(r.car_title ?? ""),
+      reason: String(r.reason ?? ""),
+      reporterUser: String(r.reporter_user ?? ""),
+      dedupKey: String(r.dedup_key ?? ""),
+      status: String(r.status ?? "pending"),
+      verificationResult: String(r.verification_result ?? ""),
+      verifiedAt: toDateOrNull(r.verified_at),
+      created: toDateOrNull(r.created) ?? new Date(),
+    }));
+  }
+
+  async resolveAvailabilityReportsByRef(
+    ref: string,
+    status: string,
+    verificationResult: string,
+    verifiedAt: Date,
+  ): Promise<number> {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `UPDATE car_availability_reports
+         SET status = ?, verification_result = ?, verified_at = ?, updated = ?
+         WHERE car_ref = ? AND status = 'pending'`,
+      )
+      .run(status, verificationResult, verifiedAt.toISOString(), now, ref);
+    return res.changes;
+  }
+
+  async countAvailabilityReportsForCarro(carroId: string): Promise<number> {
+    const row = this.db
+      .prepare("SELECT COUNT(*) as cnt FROM car_availability_reports WHERE carro_id = ?")
+      .get(carroId) as { cnt: number } | null;
+    return Number(row?.cnt ?? 0);
   }
 
   async patchCarro(id: string, data: CarroPatch): Promise<void> {
@@ -730,6 +941,22 @@ export class SqliteAdapter implements DbAdapter {
     if (data.lastSeenAt !== undefined) {
       sets.push("last_seen_at = ?");
       params.push(data.lastSeenAt.toISOString());
+    }
+    if (data.lastVerifiedAt !== undefined) {
+      sets.push("last_verified_at = ?");
+      params.push(data.lastVerifiedAt.toISOString());
+    }
+    if (data.unavailableReason !== undefined) {
+      sets.push("unavailable_reason = ?");
+      params.push(data.unavailableReason);
+    }
+    if (data.unavailableAt !== undefined) {
+      sets.push("unavailable_at = ?");
+      params.push(data.unavailableAt ? data.unavailableAt.toISOString() : null);
+    }
+    if (data.unavailableReportsCount !== undefined) {
+      sets.push("unavailable_reports_count = ?");
+      params.push(data.unavailableReportsCount);
     }
     params.push(id);
     this.db

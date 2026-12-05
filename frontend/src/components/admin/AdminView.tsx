@@ -2,12 +2,16 @@ import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  Ban,
   Bell,
   Car,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Database,
   ExternalLink,
+  Eye,
+  EyeOff,
   History,
   Loader2,
   Pencil,
@@ -29,22 +33,27 @@ import {
   deleteAdminCarro,
   deleteAdminSource,
   fetchAdminAlerts,
+  fetchAdminAvailabilityReports,
   fetchAdminCarros,
   fetchAdminDashboardStats,
   fetchAdminSources,
   fetchAdminUsers,
   fetchCrawlerLogs,
   fetchCrawlerRuns,
+  resolveAdminAvailabilityReport,
+  toggleAdminCarHidden,
   updateAdminCarro,
   updateAdminSource,
   updateAdminUser,
   type AdminAlertOverviewItem,
+  type AdminAvailabilityReportItem,
   type AdminCrawlerLogItem,
   type AdminCrawlerRunItem,
   type AdminDashboardStats,
   type AdminSourceItem,
   type AdminUserItem,
 } from '../../services/admin';
+import { checkListingAvailability } from '../../services/api';
 import {
   DEFAULT_POCKETBASE_URL,
   isRequestAbortError,
@@ -56,6 +65,7 @@ import {
 } from '../../hooks/useDebouncedFields';
 import {
   formatBRL,
+  formatDateShortBR,
   formatDateTimeBR,
   formatMileageKm,
   formatPct,
@@ -80,6 +90,8 @@ export default function AdminView({ onInspectModelHistory }: AdminViewProps) {
   const editCarTitleId = useId();
   const deleteTitleId = useId();
   const newSourceTitleId = useId();
+  const editCarHiddenId = useId();
+  const deleteBlockRefId = useId();
 
   const [activeTab, setActiveTab] = useState<AdminTab>(() => parseAdminTabFromUrl());
   const [loading, setLoading] = useState(true);
@@ -108,8 +120,13 @@ export default function AdminView({ onInspectModelHistory }: AdminViewProps) {
   const [logs, setLogs] = useState<AdminCrawlerLogItem[]>([]);
   const [logLevel, setLogLevel] = useState('all');
 
-  // Cars moderation
+  // Cars moderation & availability reports
   const [cars, setCars] = useState<CarListingItem[]>([]);
+  const [reports, setReports] = useState<AdminAvailabilityReportItem[]>([]);
+  const [checkingReportId, setCheckingReportId] = useState<string | null>(null);
+  const [reportLiveChecks, setReportLiveChecks] = useState<
+    Record<string, { url_status: string; detail: string }>
+  >({});
   const [carsPage, setCarsPage] = useState(1);
   const [carsTotalPages, setCarsTotalPages] = useState(1);
   const [carsTotal, setCarsTotal] = useState(0);
@@ -120,6 +137,7 @@ export default function AdminView({ onInspectModelHistory }: AdminViewProps) {
     price: '',
     mileage_km: '',
     listing_status: 'active',
+    is_hidden: false,
     brand: '',
     model: '',
     version: '',
@@ -132,7 +150,9 @@ export default function AdminView({ onInspectModelHistory }: AdminViewProps) {
     type: 'car' | 'source';
     id: string;
     label: string;
+    ref?: string;
   } | null>(null);
+  const [blockRefOnDelete, setBlockRefOnDelete] = useState(true);
 
   // Source editing
   const [editingSource, setEditingSource] = useState<AdminSourceItem | null>(null);
@@ -203,20 +223,24 @@ export default function AdminView({ onInspectModelHistory }: AdminViewProps) {
   const loadCars = useCallback(
     async (signal?: AbortSignal) => {
       try {
-        const res = await fetchAdminCarros(
-          pb,
-          {
-            page: carsPage,
-            perPage: 20,
-            search: debouncedAdminSearch.carSearch,
-            status: carStatusFilter,
-          },
-          signal,
-        );
+        const [res, rep] = await Promise.all([
+          fetchAdminCarros(
+            pb,
+            {
+              page: carsPage,
+              perPage: 20,
+              search: debouncedAdminSearch.carSearch,
+              status: carStatusFilter,
+            },
+            signal,
+          ),
+          fetchAdminAvailabilityReports(pb, 'pending', 50),
+        ]);
         if (signal?.aborted) return;
         setCars(res.items);
         setCarsTotal(res.totalItems);
         setCarsTotalPages(res.totalPages);
+        setReports(rep);
       } catch (err) {
         if (signal?.aborted || isRequestAbortError(err)) return;
         throw err;
@@ -312,19 +336,31 @@ export default function AdminView({ onInspectModelHistory }: AdminViewProps) {
           ? Math.round(((priceNum - fipePriceNum) / fipePriceNum) * 1000) / 10
           : 0;
 
-      await updateAdminCarro(pb, editingCar.id, {
-        price: priceNum,
-        mileage_km: Number(carDraft.mileage_km) || 0,
-        listing_status: carDraft.listing_status,
-        brand: carDraft.brand.trim(),
-        model: carDraft.model.trim(),
-        version: carDraft.version.trim(),
-        year: Number(carDraft.year) || 0,
-        fipe_code: carDraft.fipe_code.trim(),
-        fipe_price: fipePriceNum,
-        fipe_diff_pct: diffPct,
-        notes: carDraft.notes,
-      });
+      const nextStatus = carDraft.is_hidden
+        ? 'hidden'
+        : carDraft.listing_status === 'hidden'
+          ? 'active'
+          : carDraft.listing_status;
+
+      await updateAdminCarro(
+        pb,
+        editingCar.id,
+        {
+          price: priceNum,
+          mileage_km: Number(carDraft.mileage_km) || 0,
+          listing_status: nextStatus,
+          is_hidden: carDraft.is_hidden,
+          brand: carDraft.brand.trim(),
+          model: carDraft.model.trim(),
+          version: carDraft.version.trim(),
+          year: Number(carDraft.year) || 0,
+          fipe_code: carDraft.fipe_code.trim(),
+          fipe_price: fipePriceNum,
+          fipe_diff_pct: diffPct,
+          notes: carDraft.notes,
+        },
+        editingCar.ref,
+      );
 
       setEditingCar(null);
       showNotice('Anúncio atualizado no PocketBase.');
@@ -337,13 +373,73 @@ export default function AdminView({ onInspectModelHistory }: AdminViewProps) {
     }
   }
 
+  async function handleQuickToggleHidden(car: CarListingItem) {
+    setBusyAction(true);
+    try {
+      const nextHidden = !car.globallyHidden;
+      await toggleAdminCarHidden(pb, car, nextHidden);
+      showNotice(
+        nextHidden
+          ? 'Anúncio ocultado globalmente e bloqueado no crawler.'
+          : 'Anúncio restaurado e desbloqueado no crawler.',
+      );
+      await loadCars();
+      await loadOverviewAndCrawler();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao alterar visibilidade do anúncio.');
+    } finally {
+      setBusyAction(false);
+    }
+  }
+
+  async function handleCheckReportLive(report: AdminAvailabilityReportItem) {
+    setCheckingReportId(report.id);
+    try {
+      const res = await checkListingAvailability(report.carRef);
+      setReportLiveChecks((prev) => ({ ...prev, [report.id]: res }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Falha ao verificar URL do anúncio.');
+    } finally {
+      setCheckingReportId(null);
+    }
+  }
+
+  async function handleResolveReport(
+    report: AdminAvailabilityReportItem,
+    action: 'confirm_unavailable' | 'dismiss',
+  ) {
+    setBusyAction(true);
+    try {
+      await resolveAdminAvailabilityReport(pb, report, action);
+      showNotice(
+        action === 'confirm_unavailable'
+          ? 'Anúncio marcado como indisponível e bloqueado no crawler.'
+          : 'Aviso descartado e verificação atualizada.',
+      );
+      await loadCars();
+      await loadOverviewAndCrawler();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao processar aviso.');
+    } finally {
+      setBusyAction(false);
+    }
+  }
+
   async function handleConfirmDelete() {
     if (!deleteTarget) return;
     setBusyAction(true);
     try {
       if (deleteTarget.type === 'car') {
-        await deleteAdminCarro(pb, deleteTarget.id);
-        showNotice('Anúncio removido.');
+        await deleteAdminCarro(
+          pb,
+          deleteTarget.id,
+          blockRefOnDelete ? deleteTarget.ref : undefined,
+        );
+        showNotice(
+          blockRefOnDelete && deleteTarget.ref
+            ? 'Anúncio removido e URL bloqueada no crawler.'
+            : 'Anúncio removido.',
+        );
         await loadCars();
       } else {
         await deleteAdminSource(pb, deleteTarget.id);
@@ -520,7 +616,8 @@ export default function AdminView({ onInspectModelHistory }: AdminViewProps) {
                 {(stats?.totalCarros ?? 0).toLocaleString('pt-BR')}
               </p>
               <p className="text-[11px] text-[#707070] dark:text-[#a1a1aa] tabular-nums">
-                {stats?.activeCarros ?? 0} ativos • {stats?.inactiveCarros ?? 0} encerrados
+                {stats?.activeCarros ?? 0} ativos • {stats?.inactiveCarros ?? 0} encerrados/ocultos •{' '}
+                {stats?.blockedRefsCount ?? 0} bloqueios
               </p>
             </div>
 
@@ -556,7 +653,10 @@ export default function AdminView({ onInspectModelHistory }: AdminViewProps) {
                 {stats?.activeSources ?? 0} / {stats?.totalSources ?? 0} ativas
               </p>
               <p className="text-[11px] text-[#707070] dark:text-[#a1a1aa] tabular-nums">
-                {stats?.recentErrorsCount ?? 0} log(s) de erro registrados
+                {stats?.recentErrorsCount ?? 0} log(s) de erro •{' '}
+                <span className={stats?.pendingReportsCount ? 'text-rose-600 dark:text-rose-300 font-semibold' : ''}>
+                  {stats?.pendingReportsCount ?? 0} aviso(s) pendente(s)
+                </span>
               </p>
             </div>
           </div>
@@ -865,6 +965,105 @@ export default function AdminView({ onInspectModelHistory }: AdminViewProps) {
       {/* TAB 3: Cars moderation */}
       {activeTab === 'cars' && (
         <div className="space-y-4">
+          {reports.length > 0 && (
+            <section className="rounded-xl border border-rose-500/30 bg-rose-500/5 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Ban className="w-4 h-4 text-rose-500" aria-hidden="true" />
+                  <h2 className="text-xs font-semibold uppercase tracking-wider text-rose-700 dark:text-rose-300">
+                    Avisos de Anúncios Indisponíveis ({reports.length})
+                  </h2>
+                </div>
+                <span className="text-[11px] text-[#707070] dark:text-[#a1a1aa]">
+                  Verifique a URL ao vivo, confirme indisponibilidade ou descarte
+                </span>
+              </div>
+
+              <div className="space-y-2 max-h-72 overflow-y-auto">
+                {reports.map((rep) => {
+                  const live = reportLiveChecks[rep.id];
+                  const isChecking = checkingReportId === rep.id;
+                  return (
+                    <div
+                      key={rep.id}
+                      className="rounded-lg border border-[#ededed] dark:border-[#27272a] bg-[#ffffff] dark:bg-[#18181b] p-3 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5"
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-xs font-semibold text-[#171717] dark:text-[#ededed] truncate">
+                            {rep.carTitle}
+                          </span>
+                          <span className="inline-flex items-center h-5 px-1.5 rounded-[4px] text-[10px] font-medium bg-rose-500/10 text-rose-700 dark:text-rose-300 border border-rose-500/30">
+                            {rep.reason}
+                          </span>
+                          {(live?.url_status || rep.verificationResult) && (
+                            <span
+                              className={`inline-flex items-center h-5 px-1.5 rounded-[4px] text-[10px] font-medium border ${
+                                (live?.url_status ?? rep.verificationResult) === 'inactive'
+                                  ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/40'
+                                  : (live?.url_status ?? rep.verificationResult) === 'active'
+                                    ? 'bg-[#3ecf8e]/15 text-[#15803d] dark:text-[#3ecf8e] border-[#3ecf8e]/40'
+                                    : 'bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/30'
+                              }`}
+                            >
+                              URL: {live?.url_status ?? rep.verificationResult}
+                              {live?.detail ? ` (${live.detail})` : ''}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-[#707070] dark:text-[#a1a1aa] truncate tabular-nums">
+                          {formatDateTimeBR(rep.created)} •{' '}
+                          <a
+                            href={rep.carRef}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="underline hover:text-[#3ecf8e]"
+                          >
+                            {rep.carRef}
+                          </a>
+                        </p>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={isChecking || busyAction}
+                          onClick={() => void handleCheckReportLive(rep)}
+                          className="h-7 inline-flex items-center gap-1 px-2.5 rounded-[5px] border border-[#dfdfdf] dark:border-[#27272a] bg-[#fafafa] dark:bg-[#121212] text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                        >
+                          {isChecking ? (
+                            <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                          ) : (
+                            <RefreshCw className="w-3 h-3 text-[#3ecf8e]" aria-hidden="true" />
+                          )}
+                          <span>Verificar URL</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyAction}
+                          onClick={() => void handleResolveReport(rep, 'confirm_unavailable')}
+                          className="h-7 inline-flex items-center gap-1 px-2.5 rounded-[5px] bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                        >
+                          <Ban className="w-3 h-3" aria-hidden="true" />
+                          <span>Confirmar indisponível</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyAction}
+                          onClick={() => void handleResolveReport(rep, 'dismiss')}
+                          className="h-7 inline-flex items-center gap-1 px-2.5 rounded-[5px] border border-[#dfdfdf] dark:border-[#27272a] text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                        >
+                          <CheckCircle2 className="w-3 h-3 text-[#3ecf8e]" aria-hidden="true" />
+                          <span>Descartar</span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          )}
+
           <div className="flex flex-col sm:flex-row gap-2">
             <div className="relative flex-1">
               <Search className="w-3.5 h-3.5 text-[#707070] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
@@ -895,7 +1094,9 @@ export default function AdminView({ onInspectModelHistory }: AdminViewProps) {
               <option value="all">Todos os status ({carsTotal.toLocaleString('pt-BR')})</option>
               <option value="active">Ativos</option>
               <option value="inactive">Inativos</option>
+              <option value="unavailable">Indisponíveis</option>
               <option value="sold">Vendidos</option>
+              <option value="hidden">Ocultos (crawler bloqueado)</option>
             </select>
           </div>
 
@@ -919,17 +1120,30 @@ export default function AdminView({ onInspectModelHistory }: AdminViewProps) {
                       <p className="text-[10px] text-[#707070] dark:text-[#a1a1aa] tabular-nums">
                         {car.portalName} • {car.year ?? '—'} • {car.city || 'Joinville'}
                       </p>
+                      <p className="text-[10px] text-[#9a9a9a] dark:text-[#71717a] tabular-nums">
+                        {car.publishedAt
+                          ? `Anunciado ${formatDateShortBR(car.publishedAt)}`
+                          : `Coletado ${formatDateShortBR(car.firstSeenAt)}`}{' '}
+                        • Visto {formatDateShortBR(car.lastSeenAt)}
+                      </p>
                     </td>
                     <td className="px-3.5 py-2.5">
-                      <span
-                        className={`inline-flex items-center h-5 px-1.5 rounded-[4px] text-[10px] font-medium border ${
-                          car.listingStatus === 'active'
-                            ? 'bg-[#3ecf8e]/15 text-[#15803d] dark:text-[#3ecf8e] border-[#3ecf8e]/40'
-                            : 'bg-[#fafafa] dark:bg-[#121212] text-[#707070] border-[#dfdfdf] dark:border-[#27272a]'
-                        }`}
-                      >
-                        {car.listingStatus}
-                      </span>
+                      <div className="flex flex-wrap items-center gap-1">
+                        <span
+                          className={`inline-flex items-center h-5 px-1.5 rounded-[4px] text-[10px] font-medium border ${
+                            car.listingStatus === 'active' && !car.globallyHidden
+                              ? 'bg-[#3ecf8e]/15 text-[#15803d] dark:text-[#3ecf8e] border-[#3ecf8e]/40'
+                              : 'bg-[#fafafa] dark:bg-[#121212] text-[#707070] border-[#dfdfdf] dark:border-[#27272a]'
+                          }`}
+                        >
+                          {car.listingStatus}
+                        </span>
+                        {car.globallyHidden && (
+                          <span className="inline-flex items-center h-5 px-1.5 rounded-[4px] text-[10px] font-medium bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/40">
+                            oculto
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="px-3.5 py-2.5 text-right font-semibold tabular-nums">
                       {formatBRL(car.price)}
@@ -958,6 +1172,32 @@ export default function AdminView({ onInspectModelHistory }: AdminViewProps) {
                         </button>
                         <button
                           type="button"
+                          title={
+                            car.globallyHidden
+                              ? 'Restaurar e desbloquear no crawler'
+                              : 'Ocultar globalmente e bloquear no crawler'
+                          }
+                          aria-label={
+                            car.globallyHidden
+                              ? `Desocultar anúncio ${car.title}`
+                              : `Ocultar anúncio ${car.title}`
+                          }
+                          disabled={busyAction}
+                          onClick={() => void handleQuickToggleHidden(car)}
+                          className={`h-7 w-7 inline-flex items-center justify-center rounded-[5px] border cursor-pointer disabled:opacity-50 ${
+                            car.globallyHidden
+                              ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/40'
+                              : 'border-[#dfdfdf] dark:border-[#27272a] hover:border-amber-500/40'
+                          }`}
+                        >
+                          {car.globallyHidden ? (
+                            <Eye className="w-3.5 h-3.5" aria-hidden="true" />
+                          ) : (
+                            <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
                           aria-label={`Editar anúncio ${car.title}`}
                           onClick={() => {
                             setEditingCar(car);
@@ -965,6 +1205,7 @@ export default function AdminView({ onInspectModelHistory }: AdminViewProps) {
                               price: car.price ? String(car.price) : '',
                               mileage_km: car.mileageKm !== null ? String(car.mileageKm) : '',
                               listing_status: car.listingStatus || 'active',
+                              is_hidden: car.globallyHidden,
                               brand: car.brand,
                               model: car.model,
                               version: car.version,
@@ -983,9 +1224,15 @@ export default function AdminView({ onInspectModelHistory }: AdminViewProps) {
                         <button
                           type="button"
                           aria-label={`Excluir anúncio ${car.title}`}
-                          onClick={() =>
-                            setDeleteTarget({ type: 'car', id: car.id, label: car.title })
-                          }
+                          onClick={() => {
+                            setBlockRefOnDelete(true);
+                            setDeleteTarget({
+                              type: 'car',
+                              id: car.id,
+                              label: car.title,
+                              ref: car.ref,
+                            });
+                          }}
                           className="h-7 w-7 inline-flex items-center justify-center rounded-[5px] border border-[#dfdfdf] dark:border-[#27272a] text-rose-600 cursor-pointer"
                         >
                           <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
@@ -1230,8 +1477,27 @@ export default function AdminView({ onInspectModelHistory }: AdminViewProps) {
                 >
                   <option value="active">active</option>
                   <option value="inactive">inactive</option>
+                  <option value="unavailable">unavailable</option>
                   <option value="sold">sold</option>
+                  <option value="hidden">hidden</option>
                 </select>
+              </div>
+              <div className="col-span-2 flex items-center gap-2 pt-1">
+                <input
+                  id={editCarHiddenId}
+                  type="checkbox"
+                  checked={carDraft.is_hidden}
+                  onChange={(e) =>
+                    setCarDraft({ ...carDraft, is_hidden: e.target.checked })
+                  }
+                  className="h-4 w-4 accent-[#3ecf8e] rounded"
+                />
+                <label
+                  htmlFor={editCarHiddenId}
+                  className="text-xs text-[#171717] dark:text-[#ededed] cursor-pointer"
+                >
+                  Ocultar anúncio e bloquear URL no crawler (não reaparecer)
+                </label>
               </div>
               <div className="space-y-1">
                 <label className="block text-[11px] text-[#707070]">Preço (R$)</label>
@@ -1431,6 +1697,21 @@ export default function AdminView({ onInspectModelHistory }: AdminViewProps) {
               <p className="text-xs text-[#707070] dark:text-[#a1a1aa]">
                 Tem certeza que deseja excluir <strong>{deleteTarget?.label}</strong>? Esta ação não pode ser desfeita.
               </p>
+              {deleteTarget?.type === 'car' && deleteTarget.ref && (
+                <label
+                  htmlFor={deleteBlockRefId}
+                  className="flex items-center gap-2 pt-2 text-xs text-[#171717] dark:text-[#ededed] cursor-pointer"
+                >
+                  <input
+                    id={deleteBlockRefId}
+                    type="checkbox"
+                    checked={blockRefOnDelete}
+                    onChange={(e) => setBlockRefOnDelete(e.target.checked)}
+                    className="h-4 w-4 accent-[#3ecf8e] rounded"
+                  />
+                  <span>Bloquear URL no crawler para não reaparecer</span>
+                </label>
+              )}
             </div>
           </div>
           <div className="flex justify-end gap-2">

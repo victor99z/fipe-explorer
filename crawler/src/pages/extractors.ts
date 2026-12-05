@@ -7,6 +7,7 @@ import {
   normalizeBrand,
   parseCarText,
 } from "../utils/car-parser";
+import { parsePublishedDate } from "../utils/date";
 import type { ExtractedCarListing } from "./base-scraper";
 
 export interface DomCardSelectors {
@@ -17,6 +18,7 @@ export interface DomCardSelectors {
   price?: string;
   details?: string;
   seller?: string;
+  date?: string;
   image?: string;
 }
 
@@ -27,6 +29,7 @@ export interface RawDomCarCard {
   price: string;
   details: string;
   seller: string;
+  date?: string;
   image: string;
   images?: string[];
 }
@@ -164,6 +167,10 @@ function mergeTwoCarListings(
       state: pickString(base.features.state, incoming.features.state),
       address: pickString(base.features.address, incoming.features.address),
       title: pickString(base.features.title, incoming.features.title),
+      published_at: pickString(
+        base.features.published_at,
+        incoming.features.published_at,
+      ),
     },
     images:
       base.images && base.images.length > 0
@@ -299,6 +306,15 @@ function extractCarFromJsonLdNode(
       ? node.color.trim()
       : undefined;
 
+  const publishedAt =
+    parsePublishedDate(
+      node.datePosted ??
+        node.datePublished ??
+        node.dateCreated ??
+        offers?.availabilityStarts ??
+        offers?.validFrom,
+    ) ?? undefined;
+
   return {
     ref,
     text_description: title || desc,
@@ -316,6 +332,7 @@ function extractCarFromJsonLdNode(
       body_type: bodyType,
       engine_size: parsed.engine_size,
       is_turbo: parsed.is_turbo,
+      published_at: publishedAt,
       title: title || undefined,
     },
     images: normalizeImages(node.image),
@@ -440,6 +457,17 @@ export async function extractDomCarCards(
           )
           .filter(Boolean);
 
+        const readDate = (el: Element, query?: string): string => {
+          if (!query) return "";
+          const node = el.querySelector(query);
+          if (!node) return "";
+          return (
+            node.getAttribute("datetime")?.trim() ||
+            node.textContent?.trim() ||
+            ""
+          );
+        };
+
         return {
           title: readText(el, sel.title),
           href: href.trim(),
@@ -447,6 +475,7 @@ export async function extractDomCarCards(
           price: readText(el, sel.price),
           details: readAllText(el, sel.details),
           seller: readText(el, sel.seller),
+          date: readDate(el, sel.date),
           image: imgs[0] ?? "",
           images: imgs,
         };

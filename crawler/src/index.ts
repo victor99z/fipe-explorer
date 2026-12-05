@@ -1,11 +1,21 @@
+import puppeteer from "puppeteer-extra";
+import StealthPlugin from "puppeteer-extra-plugin-stealth";
 import { getAdapter } from "./clients/db";
+import type { AvailabilityReportRow, CarroRow } from "./clients/db-adapter";
 import { Logger } from "./config/logger";
+import { init_conf, user_agent } from "./config/puppeteer_conf";
 import { resolveScraperForListing } from "./pages";
 import type { ExtractedCarListing } from "./pages/base-scraper";
 import { CarrosRepository } from "./repository/carros-repository";
 import { CrawlerRunsRepository } from "./repository/crawler-runs-repository";
 import { backfillUnmatchedCarros, rematchAllCarrosFipe } from "./services/fipe-enricher";
-import { checkListingUrlAvailability } from "./services/listing-availability";
+import {
+  checkListingUrlAvailabilityDetailed,
+  checkListingUrlWithPuppeteerPage,
+  type ListingAvailabilityResult,
+} from "./services/listing-availability";
+
+puppeteer.use(StealthPlugin());
 
 interface CliOptions {
   pageStartOverride: number | null;
@@ -17,6 +27,7 @@ interface CliOptions {
   rematchFipe: boolean;
   backfillHistory: boolean;
   verifyStale: boolean;
+  verifyReports: boolean;
   sampleLimit: number | null;
   allSites: boolean;
   siteFilter: string | null;
@@ -45,6 +56,7 @@ function parseCliArgs(argv: string[]): CliOptions {
   const rematchFipe = argv.includes("--rematch-fipe");
   const backfillHistory = argv.includes("--backfill-history");
   const verifyStale = argv.includes("--verify-stale");
+  const verifyReports = argv.includes("--verify-reports");
   const allSites = argv.includes("--all-sites");
   const daemon = argv.includes("--daemon");
   const siteArg = argv.find((arg) => arg.startsWith("--site="));
@@ -60,6 +72,7 @@ function parseCliArgs(argv: string[]): CliOptions {
     rematchFipe,
     backfillHistory,
     verifyStale,
+    verifyReports,
     sampleLimit,
     allSites,
     siteFilter,
@@ -67,14 +80,243 @@ function parseCliArgs(argv: string[]): CliOptions {
   };
 }
 
+function resolveTtlExpireHours(): number {
+  const raw = parseFloat(process.env.STALE_AD_TTL_HOURS ?? "96");
+  return Number.isFinite(raw) && raw >= 12 ? raw : 96;
+}
+
+function resolveHardTtlHours(): number {
+  const raw = parseFloat(process.env.STALE_HARD_TTL_HOURS ?? "168");
+  return Number.isFinite(raw) && raw >= 24 ? raw : 168;
+}
+
+function resolveStaleVerifyLimit(): number {
+  const raw = parseInt(process.env.STALE_VERIFY_LIMIT ?? "250", 10);
+  if (!Number.isFinite(raw)) return 250;
+  return Math.max(10, Math.min(1000, raw));
+}
+
+function resolveStalePuppeteerLimit(): number {
+  const raw = parseInt(process.env.STALE_PUPPETEER_LIMIT ?? "25", 10);
+  if (!Number.isFinite(raw)) return 25;
+  return Math.max(0, Math.min(100, raw));
+}
+
+function resolveReportThreshold(): number {
+  const raw = parseInt(process.env.UNAVAILABLE_REPORT_THRESHOLD ?? "2", 10);
+  return Number.isFinite(raw) && raw >= 1 ? raw : 2;
+}
+
+function resolveReportPollMs(): number {
+  const raw = parseFloat(process.env.REPORT_POLL_INTERVAL_MINUTES ?? "15");
+  const mins = Number.isFinite(raw) && raw >= 1 ? raw : 15;
+  return Math.round(mins * 60_000);
+}
+
+async function verifyUnknownUrlsWithPuppeteer(
+  refs: string[],
+  maxChecks: number,
+): Promise<Map<string, ListingAvailabilityResult>> {
+  const results = new Map<string, ListingAvailabilityResult>();
+  const targets = refs.slice(0, maxChecks);
+  if (targets.length === 0) return results;
+
+  const browser = await puppeteer.launch({ ...init_conf });
+  try {
+    const page = await browser.newPage();
+    await page.setUserAgent(user_agent);
+    await page.setExtraHTTPHeaders({
+      "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
+    });
+
+    for (let i = 0; i < targets.length; i++) {
+      const ref = targets[i]!;
+      results.set(ref, await checkListingUrlWithPuppeteerPage(page, ref));
+      if (i + 1 < targets.length) {
+        await new Promise((r) => setTimeout(r, 400));
+      }
+    }
+  } catch (err) {
+    Logger.warn(
+      { err: err instanceof Error ? err.message : String(err) },
+      "Puppeteer availability fallback encountered an error",
+    );
+  } finally {
+    await browser.close().catch(() => undefined);
+  }
+  return results;
+}
+
+async function runWithConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const out: R[] = new Array(items.length);
+  let nextIdx = 0;
+
+  async function runNext(): Promise<void> {
+    while (nextIdx < items.length) {
+      const idx = nextIdx++;
+      out[idx] = await worker(items[idx]!, idx);
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  }
+
+  const runners = Array.from(
+    { length: Math.min(concurrency, Math.max(1, items.length)) },
+    () => runNext(),
+  );
+  await Promise.all(runners);
+  return out;
+}
+
+async function runVerifyReportsPass(limit = 100): Promise<{
+  checked: number;
+  deactivated: number;
+  activeConfirmed: number;
+  stillPending: number;
+}> {
+  const pending = await CarrosRepository.getPendingReports(limit);
+  if (pending.length === 0) {
+    return { checked: 0, deactivated: 0, activeConfirmed: 0, stillPending: 0 };
+  }
+
+  const byRef = new Map<string, AvailabilityReportRow[]>();
+  for (const r of pending) {
+    const ref = r.carRef.trim();
+    if (!ref) continue;
+    const arr = byRef.get(ref) ?? [];
+    arr.push(r);
+    byRef.set(ref, arr);
+  }
+
+  const uniqueRefs = [...byRef.keys()];
+  const httpResults = await runWithConcurrency(uniqueRefs, 4, async (ref) => ({
+    ref,
+    res: await checkListingUrlAvailabilityDetailed(ref),
+  }));
+
+  const checkMap = new Map<string, ListingAvailabilityResult>();
+  const unknownRefs: string[] = [];
+  for (const entry of httpResults) {
+    checkMap.set(entry.ref, entry.res);
+    if (entry.res.status === "unknown") {
+      unknownRefs.push(entry.ref);
+    }
+  }
+
+  const puppeteerLimit = resolveStalePuppeteerLimit();
+  if (unknownRefs.length > 0 && puppeteerLimit > 0) {
+    const pupResults = await verifyUnknownUrlsWithPuppeteer(
+      unknownRefs,
+      puppeteerLimit,
+    );
+    for (const [ref, res] of pupResults.entries()) {
+      checkMap.set(ref, res);
+    }
+  }
+
+  const now = new Date();
+  const ttlCutoffMs = now.getTime() - resolveTtlExpireHours() * 3_600_000;
+  const threshold = resolveReportThreshold();
+
+  let deactivated = 0;
+  let activeConfirmed = 0;
+  let stillPending = 0;
+
+  for (const [ref, reports] of byRef.entries()) {
+    const check = checkMap.get(ref) ?? {
+      status: "unknown" as const,
+      reason: "unchecked",
+    };
+    const matches = await CarrosRepository.getByRef(ref).catch(() => []);
+    const row: CarroRow | undefined = matches[0];
+
+    if (check.status === "inactive") {
+      if (row) {
+        await CarrosRepository.markListingUnavailable(row, check.reason, now);
+      } else {
+        await CarrosRepository.blockRef(ref, check.reason, reports[0]?.carroId, "report_verify");
+      }
+      await CarrosRepository.resolveReportsByRef(
+        ref,
+        "confirmed_unavailable",
+        check.reason,
+        now,
+      );
+      deactivated++;
+      continue;
+    }
+
+    if (check.status === "active") {
+      if (row) {
+        await CarrosRepository.touchVerified(row.id, now, true);
+      }
+      await CarrosRepository.resolveReportsByRef(
+        ref,
+        "confirmed_active",
+        check.reason,
+        now,
+      );
+      activeConfirmed++;
+      continue;
+    }
+
+    const totalReportsForCar = row
+      ? Math.max(
+          reports.length,
+          await CarrosRepository.countReportsForCarro(row.id).catch(() => reports.length),
+        )
+      : reports.length;
+    const lastSeen = row ? (row.lastSeenAt ?? row.updated ?? row.created) : null;
+    const isStaleByAge = lastSeen ? lastSeen.getTime() < ttlCutoffMs : false;
+
+    if (totalReportsForCar >= threshold || isStaleByAge) {
+      const reason =
+        totalReportsForCar >= threshold ? "community_reported" : "reported_and_stale";
+      if (row) {
+        await CarrosRepository.markListingUnavailable(row, reason, now);
+      } else {
+        await CarrosRepository.blockRef(ref, reason, reports[0]?.carroId, "report_threshold");
+      }
+      await CarrosRepository.resolveReportsByRef(
+        ref,
+        "confirmed_unavailable",
+        reason,
+        now,
+      );
+      deactivated++;
+    } else {
+      stillPending++;
+    }
+  }
+
+  return {
+    checked: uniqueRefs.length,
+    deactivated,
+    activeConfirmed,
+    stillPending,
+  };
+}
+
 async function runVerifyStalePass(params: {
   limit: number;
   minAgeHours: number;
   ttlExpireHours: number;
-}): Promise<{ checked: number; deactivated: number; renewed: number }> {
+  hardTtlHours?: number;
+}): Promise<{
+  checked: number;
+  deactivated: number;
+  renewed: number;
+  hardExpired: number;
+}> {
   const now = new Date();
   const staleCutoff = new Date(now.getTime() - params.minAgeHours * 3_600_000);
   const ttlCutoff = new Date(now.getTime() - params.ttlExpireHours * 3_600_000);
+  const hardTtlCutoff = new Date(
+    now.getTime() - (params.hardTtlHours ?? resolveHardTtlHours()) * 3_600_000,
+  );
   const candidates = await CarrosRepository.getActiveStaleSince(
     staleCutoff,
     params.limit,
@@ -84,33 +326,65 @@ async function runVerifyStalePass(params: {
   let deactivated = 0;
   let renewed = 0;
 
-  for (const row of candidates) {
+  const httpChecks = await runWithConcurrency(candidates, 4, async (row) => ({
+    row,
+    res: await checkListingUrlAvailabilityDetailed(row.ref),
+  }));
+
+  const unknownEntries: Array<{ row: CarroRow; res: ListingAvailabilityResult }> = [];
+
+  for (const entry of httpChecks) {
     checked++;
-    const status = await checkListingUrlAvailability(row.ref);
-    if (status === "inactive") {
-      await CarrosRepository.markListingInactive(row, "unavailable_url", now);
+    if (entry.res.status === "inactive") {
+      await CarrosRepository.markListingUnavailable(entry.row, entry.res.reason, now);
       deactivated++;
-    } else if (status === "active") {
-      await CarrosRepository.touchLastSeen(row.id, now);
+    } else if (entry.res.status === "active") {
+      await CarrosRepository.touchVerified(entry.row.id, now, true);
       renewed++;
     } else {
-      const lastSeen = row.lastSeenAt ?? row.updated ?? row.created;
-      if (lastSeen && lastSeen.getTime() < ttlCutoff.getTime()) {
-        await CarrosRepository.markListingInactive(row, "ttl_expired", now);
-        deactivated++;
-      }
-    }
-    if (checked < candidates.length) {
-      await new Promise((r) => setTimeout(r, 500));
+      unknownEntries.push(entry);
     }
   }
 
-  return { checked, deactivated, renewed };
-}
+  const puppeteerLimit = resolveStalePuppeteerLimit();
+  const pupResults =
+    unknownEntries.length > 0 && puppeteerLimit > 0
+      ? await verifyUnknownUrlsWithPuppeteer(
+          unknownEntries.map((u) => u.row.ref),
+          puppeteerLimit,
+        )
+      : new Map<string, ListingAvailabilityResult>();
 
-function resolveTtlExpireHours(): number {
-  const raw = parseFloat(process.env.STALE_AD_TTL_HOURS ?? "168");
-  return Number.isFinite(raw) && raw >= 24 ? raw : 168;
+  for (const entry of unknownEntries) {
+    const finalRes = pupResults.get(entry.row.ref) ?? entry.res;
+    if (finalRes.status === "inactive") {
+      await CarrosRepository.markListingUnavailable(entry.row, finalRes.reason, now);
+      deactivated++;
+    } else if (finalRes.status === "active") {
+      await CarrosRepository.touchVerified(entry.row.id, now, true);
+      renewed++;
+    } else {
+      const lastSeen = entry.row.lastSeenAt ?? entry.row.updated ?? entry.row.created;
+      if (lastSeen && lastSeen.getTime() < ttlCutoff.getTime()) {
+        await CarrosRepository.markListingInactive(entry.row, "ttl_expired", now);
+        deactivated++;
+      } else {
+        await CarrosRepository.touchVerified(entry.row.id, now, false);
+      }
+    }
+  }
+
+  let hardExpired = 0;
+  const hardTtlRows = await CarrosRepository.getActivePastHardTtl(
+    hardTtlCutoff,
+    500,
+  ).catch(() => []);
+  for (const row of hardTtlRows) {
+    await CarrosRepository.markListingInactive(row, "hard_ttl_expired", now);
+    hardExpired++;
+  }
+
+  return { checked, deactivated, renewed, hardExpired };
 }
 
 function resolveIntervalMs(): number {
@@ -140,6 +414,7 @@ async function runSingleCrawlCycle(options: CliOptions): Promise<void> {
     rematchFipe,
     backfillHistory,
     verifyStale,
+    verifyReports,
     sampleLimit,
     allSites,
     siteFilter,
@@ -210,13 +485,35 @@ async function runSingleCrawlCycle(options: CliOptions): Promise<void> {
 
   if (verifyStale) {
     const res = await runVerifyStalePass({
-      limit: sampleLimit ?? 100,
+      limit: sampleLimit ?? resolveStaleVerifyLimit(),
       minAgeHours: 12,
       ttlExpireHours: resolveTtlExpireHours(),
+      hardTtlHours: resolveHardTtlHours(),
     });
     Logger.info(res, "Completed stale ad availability verification");
     await CrawlerRunsRepository.flushLogs();
     return;
+  }
+
+  if (verifyReports) {
+    const res = await runVerifyReportsPass(sampleLimit ?? 100);
+    Logger.info(res, "Completed community availability reports verification");
+    await CrawlerRunsRepository.flushLogs();
+    return;
+  }
+
+  if (sampleLimit === null) {
+    try {
+      const preReports = await runVerifyReportsPass(100);
+      if (preReports.checked > 0) {
+        Logger.info(preReports, "Pre-crawl availability reports verification finished");
+      }
+    } catch (err) {
+      Logger.warn(
+        { err: err instanceof Error ? err.message : String(err) },
+        "Pre-crawl availability reports pass skipped",
+      );
+    }
   }
 
   try {
@@ -348,17 +645,30 @@ async function runSingleCrawlCycle(options: CliOptions): Promise<void> {
 
   try {
     const staleCheck = await runVerifyStalePass({
-      limit: 25,
+      limit: resolveStaleVerifyLimit(),
       minAgeHours: 24,
       ttlExpireHours: resolveTtlExpireHours(),
+      hardTtlHours: resolveHardTtlHours(),
     });
-    if (staleCheck.checked > 0) {
+    if (staleCheck.checked > 0 || staleCheck.hardExpired > 0) {
       Logger.info(staleCheck, "Post-crawl stale availability pass finished");
     }
   } catch (err) {
     Logger.warn(
       { err: err instanceof Error ? err.message : String(err) },
       "Post-crawl stale availability pass skipped",
+    );
+  }
+
+  try {
+    const postReports = await runVerifyReportsPass(100);
+    if (postReports.checked > 0) {
+      Logger.info(postReports, "Post-crawl availability reports verification finished");
+    }
+  } catch (err) {
+    Logger.warn(
+      { err: err instanceof Error ? err.message : String(err) },
+      "Post-crawl availability reports pass skipped",
     );
   }
 
@@ -421,7 +731,26 @@ async function main(): Promise<void> {
 
     if (shuttingDown) break;
     Logger.info({ intervalHours }, `Sleeping ${intervalHours}h until next crawl`);
-    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+    const reportPollMs = resolveReportPollMs();
+    let remainingMs = intervalMs;
+    while (remainingMs > 0 && !shuttingDown) {
+      const sliceMs = Math.min(remainingMs, reportPollMs);
+      await new Promise((resolve) => setTimeout(resolve, sliceMs));
+      remainingMs -= sliceMs;
+      if (remainingMs > 0 && !shuttingDown && hasPocketBaseCredentials()) {
+        try {
+          const pollRes = await runVerifyReportsPass(50);
+          if (pollRes.checked > 0) {
+            Logger.info(pollRes, "Daemon sleep poll verified pending availability reports");
+          }
+        } catch (err) {
+          Logger.warn(
+            { err: err instanceof Error ? err.message : String(err) },
+            "Daemon report poll failed",
+          );
+        }
+      }
+    }
   }
 }
 

@@ -104,6 +104,15 @@ export async function runScraper(
 
   Logger.info(`Starting crawl for ${config.siteName}...`);
   const listing = await CarrosRepository.getListingById(id_listing);
+  const blockedRefs = await CarrosRepository.getBlockedRefsSet().catch(
+    () => new Set<string>(),
+  );
+  if (blockedRefs.size > 0) {
+    Logger.info(
+      { site: config.siteName, blockedCount: blockedRefs.size },
+      `[${config.siteName}] Loaded ${blockedRefs.size} blocked/hidden listing ref(s)`,
+    );
+  }
 
   const browser = await puppeteer.launch({ ...init_conf });
   const page: Page = await browser.newPage();
@@ -186,15 +195,28 @@ export async function runScraper(
         continue;
       }
 
-      for (const item of await enrichListingsWithFipe(extracted)) {
+      const unblocked = extracted.filter((item) => !blockedRefs.has(item.ref));
+      const skippedBlocked = extracted.length - unblocked.length;
+      if (skippedBlocked > 0) {
+        Logger.debug(
+          { site: config.siteName, pageNum, skippedBlocked },
+          `[${config.siteName}] Skipped ${skippedBlocked} blocked/hidden listing(s) on page ${pageNum}`,
+        );
+      }
+
+      for (const item of await enrichListingsWithFipe(unblocked)) {
         try {
-          await CarrosRepository.create({
+          const saved = await CarrosRepository.create({
             ref: item.ref,
             text_description: item.text_description,
             features: item.features,
             id_listing,
             images: item.images ?? [],
           });
+          if (saved.skipped) {
+            blockedRefs.add(item.ref);
+            continue;
+          }
           scrapedCounter++;
           if (maxListings !== undefined) {
             savedSamples.push(item);

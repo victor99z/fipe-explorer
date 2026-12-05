@@ -53,6 +53,37 @@ export interface CarroRecord {
   price_changes_count: number;
   last_price_change_at: string;
   listing_status: string;
+  published_at: string;
+  last_verified_at: string;
+  unavailable_reason: string;
+  unavailable_at: string;
+  unavailable_reports_count: number;
+  created: string;
+  updated: string;
+}
+
+export interface CarBlockedRefRecord {
+  id: string;
+  ref: string;
+  reason: string;
+  carro_id: string;
+  created_by: string;
+  created: string;
+  updated: string;
+}
+
+export interface CarAvailabilityReportRecord {
+  id: string;
+  carro_id: string;
+  car_ref: string;
+  car_title: string;
+  reason: string;
+  reporter_user: string;
+  reporter_fingerprint: string;
+  dedup_key: string;
+  status: string;
+  verification_result: string;
+  verified_at: string;
   created: string;
   updated: string;
 }

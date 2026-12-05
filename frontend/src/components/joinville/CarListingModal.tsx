@@ -1,5 +1,6 @@
 import React, { useEffect, useId, useState } from 'react';
 import {
+  Ban,
   BellPlus,
   Calendar,
   Car,
@@ -43,6 +44,7 @@ interface CarListingModalProps {
   onClose: () => void;
   onToggleFavorite: (car: CarListingItem) => Promise<void>;
   onToggleHidden: (car: CarListingItem) => Promise<void>;
+  onReportUnavailable?: (car: CarListingItem) => void;
   onSaveNotes: (car: CarListingItem, notes: string) => Promise<void>;
   onInspectModelHistory?: (query: string) => void;
   onCreateAlert?: (prefill: Partial<CarAlertInput>) => void;
@@ -53,6 +55,7 @@ export function CarListingModal({
   onClose,
   onToggleFavorite,
   onToggleHidden,
+  onReportUnavailable,
   onSaveNotes,
   onInspectModelHistory,
   onCreateAlert,
@@ -156,6 +159,15 @@ export function CarListingModal({
                   {formatPct(diffPct)} vs FIPE
                 </span>
               )}
+              {car.globallyHidden ? (
+                <span className="inline-flex items-center h-5 sm:h-6 px-2 rounded-[4px] text-[10px] sm:text-xs leading-none font-medium bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/40">
+                  Oculto no crawler
+                </span>
+              ) : car.listingStatus && car.listingStatus !== 'active' ? (
+                <span className="inline-flex items-center h-5 sm:h-6 px-2 rounded-[4px] text-[10px] sm:text-xs leading-none font-medium bg-rose-500/10 text-rose-700 dark:text-rose-300 border border-rose-500/30">
+                  {car.listingStatus === 'sold' ? 'Vendido' : 'Indisponível'}
+                </span>
+              ) : null}
             </div>
             <h2
               id={titleId}
@@ -350,14 +362,31 @@ export function CarListingModal({
 
               {/* Ad price/km history */}
               <div className="rounded-lg border border-[#ededed] dark:border-[#27272a] bg-[#fafafa] dark:bg-[#121212] p-3 space-y-2">
-                <div className="flex items-center justify-between gap-2 text-[11px]">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                   <span className="inline-flex items-center gap-1 font-semibold uppercase tracking-wider text-[#707070] dark:text-[#a1a1aa]">
                     <Clock className="w-3 h-3 text-[#3ecf8e]" aria-hidden="true" />
                     Histórico do anúncio
                   </span>
                   <span className="text-[#707070] dark:text-[#a1a1aa] tabular-nums">
-                    Visto: {formatDateShortBR(car.firstSeenAt)} – {formatDateShortBR(car.lastSeenAt)}
+                    Coletado: {formatDateShortBR(car.firstSeenAt)} – {formatDateShortBR(car.lastSeenAt)}
                   </span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[#707070] dark:text-[#a1a1aa] tabular-nums">
+                  <span>
+                    Anunciado em:{' '}
+                    <strong className="text-[#171717] dark:text-[#ededed]">
+                      {car.publishedAt ? formatDateTimeBR(car.publishedAt) : 'Não informada pelo portal'}
+                    </strong>
+                  </span>
+                  {car.lastVerifiedAt && (
+                    <span>
+                      • Verificado em:{' '}
+                      <strong className="text-[#171717] dark:text-[#ededed]">
+                        {formatDateShortBR(car.lastVerifiedAt)}
+                      </strong>
+                    </span>
+                  )}
                 </div>
 
                 {!isAuthenticated ? (
@@ -500,6 +529,17 @@ export function CarListingModal({
               <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
               <span>{car.hidden ? 'Oculto' : 'Ocultar'}</span>
             </button>
+
+            {onReportUnavailable && car.listingStatus === 'active' && (
+              <button
+                type="button"
+                onClick={() => onReportUnavailable(car)}
+                className="h-8 inline-flex items-center gap-1.5 px-3 rounded-[6px] border border-[#dfdfdf] dark:border-[#27272a] bg-[#ffffff] dark:bg-[#121212] text-[#707070] dark:text-[#a1a1aa] hover:border-rose-500/40 hover:text-rose-600 dark:hover:text-rose-300 text-xs font-medium transition-colors cursor-pointer"
+              >
+                <Ban className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Indisponível</span>
+              </button>
+            )}
           </div>
 
           <a

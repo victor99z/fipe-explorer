@@ -1,5 +1,5 @@
 import PocketBase, { ClientResponseError } from 'pocketbase';
-import { matchListingsFipe } from './api';
+import { matchListingsFipe, reportListingUnavailable } from './api';
 import type { FipeMatchRequestItem, FipeMatchResult } from '../types/vehicle';
 
 export const PB_CAR_COLLECTIONS = {
@@ -11,6 +11,8 @@ export const PB_CAR_COLLECTIONS = {
   USER_CURATION: 'user_car_curation',
   ALERTS: 'car_alerts',
   ALERT_NOTIFICATIONS: 'car_alert_notifications',
+  BLOCKED_REFS: 'car_blocked_refs',
+  AVAILABILITY_REPORTS: 'car_availability_reports',
 } as const;
 
 export const DEFAULT_POCKETBASE_URL =
@@ -18,6 +20,7 @@ export const DEFAULT_POCKETBASE_URL =
   'https://pb.victorbernardes.dev';
 
 const CAR_PREFS_STORAGE_KEY = 'fipex_car_prefs';
+const REPORTER_FP_STORAGE_KEY = 'fipex_reporter_fp';
 
 const LIST_CARD_FIELDS = [
   'id',
@@ -51,9 +54,15 @@ const LIST_CARD_FIELDS = [
   'fipe_year',
   'fipe_ref_period',
   'fipe_diff_pct',
+  'is_hidden',
   'notes',
   'first_seen_at',
   'last_seen_at',
+  'published_at',
+  'last_verified_at',
+  'unavailable_reason',
+  'unavailable_at',
+  'unavailable_reports_count',
   'initial_price',
   'lowest_price',
   'highest_price',
@@ -74,6 +83,7 @@ export interface LocalCarPref {
   favorite?: boolean;
   hidden?: boolean;
   notes?: string;
+  ref?: string;
 }
 
 export type LocalCarPrefsMap = Record<string, LocalCarPref>;
@@ -110,9 +120,15 @@ export interface CarListingItem {
   images: CarImage[];
   favorite: boolean;
   hidden: boolean;
+  globallyHidden: boolean;
   notes: string;
   firstSeenAt: string;
   lastSeenAt: string;
+  publishedAt: string;
+  lastVerifiedAt: string;
+  unavailableReason: string;
+  unavailableAt: string;
+  unavailableReportsCount: number;
   initialPrice: number | null;
   lowestPrice: number | null;
   highestPrice: number | null;
@@ -127,11 +143,14 @@ export type VisibilityMode = 'active' | 'favorites' | 'hidden' | 'all';
 export type SortMode =
   | 'relevance'
   | 'newest'
+  | 'published_desc'
   | 'price_asc'
   | 'price_desc'
   | 'km_asc'
   | 'fipe_discount_desc'
   | 'year_desc';
+
+export type UnavailableReason = 'sold' | 'unavailable' | 'broken_link' | 'invalid';
 
 export interface CarListQueryParams {
   page: number;
@@ -157,6 +176,7 @@ export interface CarListQueryParams {
   visibilityMode?: VisibilityMode;
   sortBy?: SortMode;
   userId?: string | null;
+  isAdmin?: boolean;
   curationMap?: LocalCarPrefsMap;
 }
 
@@ -487,6 +507,7 @@ export function mapCarRecord(
   pb: PocketBase,
   record: Record<string, unknown>,
   localPrefs: LocalCarPrefsMap,
+  hiddenRefs?: Set<string>,
 ): CarListingItem {
   const id = String(record.id ?? '');
   const ref = toStringVal(record.ref);
@@ -551,8 +572,12 @@ export function mapCarRecord(
     inferred.isTurbo;
 
   const pref = localPrefs[id];
+  const globallyHidden = Boolean(record.is_hidden);
   const favorite = Boolean(pref?.favorite);
-  const hidden = Boolean(pref?.hidden);
+  const hidden =
+    globallyHidden ||
+    Boolean(pref?.hidden) ||
+    (ref ? (hiddenRefs?.has(ref) ?? false) : false);
   const notes = pref?.notes ?? toStringVal(record.notes);
 
   return {
@@ -587,9 +612,19 @@ export function mapCarRecord(
     images: buildCarImages(pb, record),
     favorite,
     hidden,
+    globallyHidden,
     notes,
     firstSeenAt: toStringVal(record.first_seen_at) || toStringVal(record.created),
     lastSeenAt: toStringVal(record.last_seen_at) || toStringVal(record.updated),
+    publishedAt: toStringVal(record.published_at),
+    lastVerifiedAt: toStringVal(record.last_verified_at),
+    unavailableReason: toStringVal(record.unavailable_reason),
+    unavailableAt: toStringVal(record.unavailable_at),
+    unavailableReportsCount:
+      typeof record.unavailable_reports_count === 'number' &&
+      Number.isFinite(record.unavailable_reports_count)
+        ? record.unavailable_reports_count
+        : 0,
     initialPrice: toNumber(record.initial_price),
     lowestPrice: toNumber(record.lowest_price),
     highestPrice: toNumber(record.highest_price),
@@ -688,7 +723,33 @@ export function buildTokenizedSearchClauses(
   return clauses;
 }
 
-const ACTIVE_LISTING_FILTER = '(listing_status = "" || listing_status = "active")';
+const ACTIVE_LISTING_FILTER = '(listing_status = "" || listing_status = "active") && is_hidden != true';
+
+function collectHiddenIdsAndRefs(localPrefs: LocalCarPrefsMap): {
+  hiddenIds: string[];
+  hiddenRefs: string[];
+  hiddenIdsSet: Set<string>;
+  hiddenRefsSet: Set<string>;
+} {
+  const hiddenIds: string[] = [];
+  const hiddenRefsSet = new Set<string>();
+  const hiddenIdsSet = new Set<string>();
+
+  for (const [id, p] of Object.entries(localPrefs)) {
+    if (!p?.hidden) continue;
+    hiddenIds.push(id);
+    hiddenIdsSet.add(id);
+    const ref = typeof p.ref === 'string' ? p.ref.trim() : '';
+    if (ref) hiddenRefsSet.add(ref);
+  }
+
+  return {
+    hiddenIds,
+    hiddenRefs: [...hiddenRefsSet],
+    hiddenIdsSet,
+    hiddenRefsSet,
+  };
+}
 
 function buildFilterExpression(
   pb: PocketBase,
@@ -697,26 +758,42 @@ function buildFilterExpression(
 ): { filter: string; shortCircuitEmpty: boolean } {
   const clauses: string[] = [];
 
-  // Visibility filter + hide unavailable/expired listings in public 'active' tab
-  const favIds = Object.entries(localPrefs)
-    .filter(([, p]) => p.favorite && !p.hidden)
-    .map(([id]) => id);
-  const hiddenIds = Object.entries(localPrefs)
-    .filter(([, p]) => p.hidden)
-    .map(([id]) => id);
+  // Visibility filter + hide unavailable/expired/hidden listings in public 'active' tab
+  const favEntries = Object.entries(localPrefs).filter(([, p]) => p.favorite && !p.hidden);
+  const favIds = favEntries.map(([id]) => id);
+  const favRefs = favEntries
+    .map(([, p]) => (typeof p.ref === 'string' ? p.ref.trim() : ''))
+    .filter(Boolean);
+  const { hiddenIds, hiddenRefs } = collectHiddenIdsAndRefs(localPrefs);
 
   if (params.visibilityMode === 'favorites') {
     if (favIds.length === 0) return { filter: '', shortCircuitEmpty: true };
-    const ors = favIds.slice(0, 60).map((id, idx) => pb.filter(`id = {:fav${idx}}`, { [`fav${idx}`]: id }));
+    const ors = [
+      ...favIds.slice(0, 50).map((id, idx) => pb.filter(`id = {:fav${idx}}`, { [`fav${idx}`]: id })),
+      ...favRefs
+        .slice(0, 50)
+        .map((ref, idx) => pb.filter(`ref = {:favr${idx}}`, { [`favr${idx}`]: ref })),
+    ];
     clauses.push(`(${ors.join(' || ')})`);
   } else if (params.visibilityMode === 'hidden') {
-    if (hiddenIds.length === 0) return { filter: '', shortCircuitEmpty: true };
-    const ors = hiddenIds.slice(0, 60).map((id, idx) => pb.filter(`id = {:hid${idx}}`, { [`hid${idx}`]: id }));
+    const ors = [
+      ...hiddenIds.slice(0, 40).map((id, idx) => pb.filter(`id = {:hid${idx}}`, { [`hid${idx}`]: id })),
+      ...hiddenRefs
+        .slice(0, 40)
+        .map((ref, idx) => pb.filter(`ref = {:hidr${idx}}`, { [`hidr${idx}`]: ref })),
+    ];
+    if (params.isAdmin) {
+      ors.push('(is_hidden = true || listing_status = "hidden")');
+    }
+    if (ors.length === 0) return { filter: '', shortCircuitEmpty: true };
     clauses.push(`(${ors.join(' || ')})`);
   } else if (params.visibilityMode === 'active') {
     clauses.push(ACTIVE_LISTING_FILTER);
-    for (const [idx, id] of hiddenIds.slice(0, 40).entries()) {
+    for (const [idx, id] of hiddenIds.slice(0, 50).entries()) {
       clauses.push(pb.filter(`id != {:ex${idx}}`, { [`ex${idx}`]: id }));
+    }
+    for (const [idx, ref] of hiddenRefs.slice(0, 50).entries()) {
+      clauses.push(pb.filter(`ref != {:exr${idx}}`, { [`exr${idx}`]: ref }));
     }
   }
 
@@ -842,6 +919,8 @@ function buildFilterExpression(
 
 function resolveSortExpr(sortBy?: SortMode): string {
   switch (sortBy) {
+    case 'published_desc':
+      return '-published_at,-first_seen_at,-updated';
     case 'price_asc':
       return 'price,-updated';
     case 'price_desc':
@@ -870,12 +949,13 @@ export async function fetchUserCurationMap(
       .collection(PB_CAR_COLLECTIONS.USER_CURATION)
       .getFullList<{
         carro_id?: string;
+        car_ref?: string;
         is_favorite?: boolean;
         is_hidden?: boolean;
         notes?: string;
       }>({
         filter: pb.filter('user = {:uid}', { uid: userId }),
-        fields: 'carro_id,is_favorite,is_hidden,notes',
+        fields: 'carro_id,car_ref,is_favorite,is_hidden,notes',
       });
     const map: LocalCarPrefsMap = {};
     for (const r of records) {
@@ -884,6 +964,7 @@ export async function fetchUserCurationMap(
         favorite: Boolean(r.is_favorite),
         hidden: Boolean(r.is_hidden),
         notes: typeof r.notes === 'string' ? r.notes : '',
+        ref: typeof r.car_ref === 'string' ? r.car_ref.trim() : '',
       };
     }
     return map;
@@ -900,12 +981,23 @@ export async function fetchPagedCarListings(
   const localPrefs = params.curationMap ?? loadLocalCarPrefs();
   const perPage = params.perPage ?? 24;
   const { filter, shortCircuitEmpty } = buildFilterExpression(pb, params, localPrefs);
+  const { hiddenIdsSet, hiddenRefsSet } = collectHiddenIdsAndRefs(localPrefs);
 
   if (shortCircuitEmpty) {
     return { items: [], page: 1, perPage, totalItems: 0, totalPages: 1 };
   }
 
   const sort = resolveSortExpr(params.sortBy);
+  const filterHiddenClientSide = (items: CarListingItem[]): CarListingItem[] => {
+    if (params.visibilityMode !== 'active') return items;
+    return items.filter(
+      (item) =>
+        !item.hidden &&
+        !item.globallyHidden &&
+        !hiddenIdsSet.has(item.id) &&
+        (!item.ref || !hiddenRefsSet.has(item.ref)),
+    );
+  };
 
   try {
     const res = await pb
@@ -918,7 +1010,9 @@ export async function fetchPagedCarListings(
       });
 
     return {
-      items: res.items.map((r) => mapCarRecord(pb, r, localPrefs)),
+      items: filterHiddenClientSide(
+        res.items.map((r) => mapCarRecord(pb, r, localPrefs, hiddenRefsSet)),
+      ),
       page: res.page,
       perPage: res.perPage,
       totalItems: res.totalItems,
@@ -936,12 +1030,15 @@ export async function fetchPagedCarListings(
         .collection(PB_CAR_COLLECTIONS.CARROS)
         .getList<Record<string, unknown>>(params.page, perPage, {
           ...(filter ? { filter } : {}),
+          sort: params.sortBy === 'published_desc' ? '-updated' : sort,
           fields:
-            'id,collectionId,collectionName,ref,text_description,id_listing,images,image_urls,price,year,mileage_km,brand,model,version,transmission,fuel,color,body_type,seller_type,neighborhood,city,state,fipe_price,fipe_code,fipe_brand,fipe_model,fipe_year,fipe_ref_period,fipe_diff_pct,notes,created,updated',
+            'id,collectionId,collectionName,ref,text_description,id_listing,images,image_urls,price,year,mileage_km,brand,model,version,transmission,fuel,color,body_type,seller_type,neighborhood,city,state,fipe_price,fipe_code,fipe_brand,fipe_model,fipe_year,fipe_ref_period,fipe_diff_pct,is_hidden,notes,created,updated',
           ...(signal ? { signal } : {}),
         });
       return {
-        items: res.items.map((r) => mapCarRecord(pb, r, localPrefs)),
+        items: filterHiddenClientSide(
+          res.items.map((r) => mapCarRecord(pb, r, localPrefs, hiddenRefsSet)),
+        ),
         page: res.page,
         perPage: res.perPage,
         totalItems: res.totalItems,
@@ -1119,6 +1216,17 @@ export async function enrichCarsWithLiveFipe(
   });
 }
 
+export function getOrCreateReporterFingerprint(): string {
+  const existing = safeStorageGet(REPORTER_FP_STORAGE_KEY);
+  if (existing && existing.trim()) return existing.trim();
+  const generated =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? `fp-${crypto.randomUUID()}`
+      : `fp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  safeStorageSet(REPORTER_FP_STORAGE_KEY, generated);
+  return generated;
+}
+
 export async function updateCarCuration(
   pb: PocketBase,
   car: CarListingItem,
@@ -1129,6 +1237,7 @@ export async function updateCarCuration(
     favorite: patch.favorite ?? car.favorite,
     hidden: patch.hidden ?? car.hidden,
     notes: patch.notes ?? car.notes,
+    ref: car.ref,
   };
 
   if (!userId) {
@@ -1169,4 +1278,154 @@ export async function updateCarCuration(
   }
 
   return nextPref;
+}
+
+export async function upsertBlockedRefInPb(
+  pb: PocketBase,
+  ref: string,
+  reason: string,
+  carroId = '',
+  createdBy = 'admin',
+): Promise<void> {
+  const clean = ref.trim();
+  if (!clean) return;
+  try {
+    await pb.collection(PB_CAR_COLLECTIONS.BLOCKED_REFS).create({
+      ref: clean,
+      reason,
+      carro_id: carroId,
+      created_by: createdBy,
+    });
+  } catch {
+    // Unique index conflict or missing remote collection -> safe no-op
+  }
+}
+
+export async function removeBlockedRefInPb(pb: PocketBase, ref: string): Promise<void> {
+  const clean = ref.trim();
+  if (!clean) return;
+  try {
+    const items = await pb
+      .collection(PB_CAR_COLLECTIONS.BLOCKED_REFS)
+      .getFullList<{ id: string }>({
+        filter: pb.filter('ref = {:ref}', { ref: clean }),
+        fields: 'id',
+      });
+    for (const rec of items) {
+      await pb.collection(PB_CAR_COLLECTIONS.BLOCKED_REFS).delete(rec.id);
+    }
+  } catch {
+    // Non-critical fallback
+  }
+}
+
+export async function setCarGlobalHidden(
+  pb: PocketBase,
+  car: CarListingItem,
+  hidden: boolean,
+  userId?: string | null,
+): Promise<LocalCarPref> {
+  await pb.collection(PB_CAR_COLLECTIONS.CARROS).update(car.id, {
+    is_hidden: hidden,
+    listing_status: hidden ? 'hidden' : 'active',
+  });
+
+  if (hidden) {
+    await upsertBlockedRefInPb(pb, car.ref, 'hidden', car.id, userId || 'admin');
+  } else {
+    await removeBlockedRefInPb(pb, car.ref);
+  }
+
+  return updateCarCuration(pb, car, { hidden }, userId);
+}
+
+export interface SubmitUnavailableReportResult {
+  outcome: 'deactivated' | 'queued';
+  message: string;
+  hiddenForUser?: boolean;
+}
+
+export async function submitUnavailableReport(
+  pb: PocketBase,
+  car: CarListingItem,
+  reason: UnavailableReason,
+  opts: { isAdmin: boolean; userId?: string | null },
+): Promise<SubmitUnavailableReportResult> {
+  const nowIso = new Date().toISOString();
+
+  if (opts.isAdmin) {
+    const targetStatus = reason === 'sold' ? 'sold' : 'unavailable';
+    await pb.collection(PB_CAR_COLLECTIONS.CARROS).update(car.id, {
+      listing_status: targetStatus,
+      unavailable_reason: reason,
+      unavailable_at: nowIso,
+      last_verified_at: nowIso,
+    });
+    await upsertBlockedRefInPb(pb, car.ref, reason, car.id, opts.userId || 'admin');
+    try {
+      await pb.collection(PB_CAR_COLLECTIONS.AVAILABILITY_REPORTS).create({
+        carro_id: car.id,
+        car_ref: car.ref,
+        car_title: car.title,
+        reason,
+        reporter_user: opts.userId ?? '',
+        reporter_fingerprint: getOrCreateReporterFingerprint(),
+        dedup_key: `${car.id}::admin::${opts.userId || 'admin'}`,
+        status: 'confirmed_unavailable',
+        verification_result: 'admin_marked',
+        verified_at: nowIso,
+      });
+    } catch {
+      // Ignore duplicate report or missing collection
+    }
+    return {
+      outcome: 'deactivated',
+      message: 'Anúncio marcado como indisponível e bloqueado para o crawler.',
+    };
+  }
+
+  const fingerprint = getOrCreateReporterFingerprint();
+  const res = await reportListingUnavailable({
+    carro_id: car.id,
+    car_ref: car.ref,
+    car_title: car.title,
+    reason,
+    reporter_fingerprint: fingerprint,
+    reporter_user: opts.userId ?? '',
+  });
+
+  if (res.action === 'deactivated') {
+    return {
+      outcome: 'deactivated',
+      message: 'Confirmamos que este anúncio não está mais ativo e ele foi removido da listagem.',
+    };
+  }
+
+  if (res.action === 'check_only' || !res.report_saved) {
+    const reporterKey = (opts.userId || fingerprint).trim();
+    try {
+      await pb.collection(PB_CAR_COLLECTIONS.AVAILABILITY_REPORTS).create({
+        carro_id: car.id,
+        car_ref: car.ref,
+        car_title: car.title,
+        reason,
+        reporter_user: opts.userId ?? '',
+        reporter_fingerprint: fingerprint,
+        dedup_key: `${car.id}::${reporterKey}`,
+        status: 'pending',
+        verification_result: res.url_status,
+        verified_at: '',
+      });
+    } catch {
+      // Duplicate or missing collection -> continue hiding locally
+    }
+  }
+
+  await updateCarCuration(pb, car, { hidden: true }, opts.userId);
+  return {
+    outcome: 'queued',
+    hiddenForUser: true,
+    message:
+      'Aviso registrado e anúncio ocultado para você. O crawler verificará a URL automaticamente.',
+  };
 }

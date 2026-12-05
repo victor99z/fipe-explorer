@@ -3,6 +3,8 @@ import {
   buildTokenizedSearchClauses,
   mapCarRecord,
   PB_CAR_COLLECTIONS,
+  removeBlockedRefInPb,
+  upsertBlockedRefInPb,
   type CarListingItem,
 } from './pocketbase';
 import { inferPortalName } from '../lib/formatters';
@@ -22,6 +24,21 @@ export interface AdminDashboardStats {
   totalSources: number;
   activeSources: number;
   recentErrorsCount: number;
+  pendingReportsCount: number;
+  blockedRefsCount: number;
+}
+
+export interface AdminAvailabilityReportItem {
+  id: string;
+  carroId: string;
+  carRef: string;
+  carTitle: string;
+  reason: string;
+  reporterUser: string;
+  status: string;
+  verificationResult: string;
+  verifiedAt: string;
+  created: string;
 }
 
 export interface AdminSourceItem {
@@ -124,9 +141,11 @@ export async function fetchAdminDashboardStats(
     totalSources,
     activeSources,
     recentErrorsCount,
+    pendingReportsCount,
+    blockedRefsCount,
   ] = await Promise.all([
     safeCount(pb, PB_CAR_COLLECTIONS.CARROS),
-    safeCount(pb, PB_CAR_COLLECTIONS.CARROS, 'listing_status != "" && listing_status != "active"'),
+    safeCount(pb, PB_CAR_COLLECTIONS.CARROS, '(listing_status != "" && listing_status != "active") || is_hidden = true'),
     safeCount(pb, PB_CAR_COLLECTIONS.CARROS, 'fipe_price > 0 && fipe_diff_pct <= 0'),
     safeCount(pb, PB_CAR_COLLECTIONS.CARROS, 'fipe_code = "" || fipe_code = "N/A"'),
     safeCount(pb, PB_CAR_COLLECTIONS.CARROS_HISTORY),
@@ -138,6 +157,8 @@ export async function fetchAdminDashboardStats(
     safeCount(pb, PB_CAR_COLLECTIONS.LISTINGS),
     safeCount(pb, PB_CAR_COLLECTIONS.LISTINGS, 'active = true'),
     safeCount(pb, PB_CAR_COLLECTIONS.CRAWLER_LOGS, 'level = "error"'),
+    safeCount(pb, PB_CAR_COLLECTIONS.AVAILABILITY_REPORTS, 'status = "pending" || status = ""'),
+    safeCount(pb, PB_CAR_COLLECTIONS.BLOCKED_REFS),
   ]);
 
   return {
@@ -155,6 +176,8 @@ export async function fetchAdminDashboardStats(
     totalSources,
     activeSources,
     recentErrorsCount,
+    pendingReportsCount,
+    blockedRefsCount,
   };
 }
 
@@ -295,7 +318,9 @@ export async function fetchAdminCarros(
   const clauses: string[] = [];
   if (params.status && params.status !== 'all') {
     if (params.status === 'active') {
-      clauses.push('(listing_status = "" || listing_status = "active")');
+      clauses.push('(listing_status = "" || listing_status = "active") && is_hidden != true');
+    } else if (params.status === 'hidden') {
+      clauses.push('(is_hidden = true || listing_status = "hidden")');
     } else {
       clauses.push(pb.filter('listing_status = {:st}', { st: params.status }));
     }
@@ -324,6 +349,7 @@ export async function updateAdminCarro(
     price?: number;
     mileage_km?: number;
     listing_status?: string;
+    is_hidden?: boolean;
     fipe_price?: number;
     fipe_code?: string;
     fipe_diff_pct?: number;
@@ -333,12 +359,148 @@ export async function updateAdminCarro(
     version?: string;
     year?: number;
   },
+  carRef?: string,
 ): Promise<void> {
   await pb.collection(PB_CAR_COLLECTIONS.CARROS).update(id, patch);
+
+  if (carRef && (patch.is_hidden !== undefined || patch.listing_status !== undefined)) {
+    const status = patch.listing_status ?? 'active';
+    const shouldBlock =
+      Boolean(patch.is_hidden) ||
+      status === 'hidden' ||
+      status === 'unavailable' ||
+      status === 'sold' ||
+      status === 'removed';
+    if (shouldBlock) {
+      await upsertBlockedRefInPb(
+        pb,
+        carRef,
+        patch.is_hidden ? 'hidden' : status,
+        id,
+        'admin',
+      );
+    } else if (patch.is_hidden === false && status === 'active') {
+      await removeBlockedRefInPb(pb, carRef);
+    }
+  }
 }
 
-export async function deleteAdminCarro(pb: PocketBase, id: string): Promise<void> {
+export async function toggleAdminCarHidden(
+  pb: PocketBase,
+  car: CarListingItem,
+  nextHidden: boolean,
+): Promise<void> {
+  await updateAdminCarro(
+    pb,
+    car.id,
+    {
+      is_hidden: nextHidden,
+      listing_status: nextHidden ? 'hidden' : 'active',
+    },
+    car.ref,
+  );
+}
+
+export async function deleteAdminCarro(
+  pb: PocketBase,
+  id: string,
+  blockRef?: string,
+): Promise<void> {
+  if (blockRef?.trim()) {
+    await upsertBlockedRefInPb(pb, blockRef.trim(), 'admin_deleted', id, 'admin');
+  }
   await pb.collection(PB_CAR_COLLECTIONS.CARROS).delete(id);
+}
+
+export async function fetchAdminAvailabilityReports(
+  pb: PocketBase,
+  statusFilter = 'pending',
+  limit = 50,
+): Promise<AdminAvailabilityReportItem[]> {
+  try {
+    const filter =
+      statusFilter === 'all'
+        ? ''
+        : statusFilter === 'pending'
+          ? 'status = "pending" || status = ""'
+          : pb.filter('status = {:st}', { st: statusFilter });
+    const res = await pb
+      .collection(PB_CAR_COLLECTIONS.AVAILABILITY_REPORTS)
+      .getList<Record<string, unknown>>(1, limit, {
+        ...(filter ? { filter } : {}),
+        sort: '-created',
+      });
+    return res.items.map((r) => ({
+      id: String(r.id),
+      carroId: toStr(r.carro_id),
+      carRef: toStr(r.car_ref),
+      carTitle: toStr(r.car_title) || 'Anúncio sem título',
+      reason: toStr(r.reason) || 'unavailable',
+      reporterUser: toStr(r.reporter_user),
+      status: toStr(r.status) || 'pending',
+      verificationResult: toStr(r.verification_result),
+      verifiedAt: toStr(r.verified_at),
+      created: toStr(r.created),
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export async function resolveAdminAvailabilityReport(
+  pb: PocketBase,
+  report: AdminAvailabilityReportItem,
+  action: 'confirm_unavailable' | 'dismiss',
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+
+  if (action === 'confirm_unavailable') {
+    const targetStatus = report.reason === 'sold' ? 'sold' : 'unavailable';
+    if (report.carroId) {
+      await pb
+        .collection(PB_CAR_COLLECTIONS.CARROS)
+        .update(report.carroId, {
+          listing_status: targetStatus,
+          unavailable_reason: report.reason || 'admin_confirmed',
+          unavailable_at: nowIso,
+          last_verified_at: nowIso,
+        })
+        .catch(() => undefined);
+    }
+    if (report.carRef) {
+      await upsertBlockedRefInPb(
+        pb,
+        report.carRef,
+        report.reason || 'admin_confirmed',
+        report.carroId,
+        'admin',
+      );
+    }
+    await pb
+      .collection(PB_CAR_COLLECTIONS.AVAILABILITY_REPORTS)
+      .update(report.id, {
+        status: 'confirmed_unavailable',
+        verification_result: 'admin_confirmed',
+        verified_at: nowIso,
+      });
+    return;
+  }
+
+  if (report.carroId) {
+    await pb
+      .collection(PB_CAR_COLLECTIONS.CARROS)
+      .update(report.carroId, {
+        last_verified_at: nowIso,
+      })
+      .catch(() => undefined);
+  }
+  await pb
+    .collection(PB_CAR_COLLECTIONS.AVAILABILITY_REPORTS)
+    .update(report.id, {
+      status: 'dismissed',
+      verification_result: 'admin_dismissed',
+      verified_at: nowIso,
+    });
 }
 
 export async function fetchAdminUsers(

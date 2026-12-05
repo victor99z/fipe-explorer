@@ -1,12 +1,14 @@
 import { randomUUID } from "crypto";
 import { getAdapter } from "../clients/db";
 import type {
+  AvailabilityReportRow,
   CarroHistoryEventType,
   CarroRow,
   ListingRow,
 } from "../clients/db-adapter";
 import { Logger } from "../config/logger";
 import type { CarroData } from "../models/carro";
+import { parsePublishedDate } from "../utils/date";
 import {
   doesCarMatchAlert,
   inferPortalName,
@@ -14,6 +16,7 @@ import {
 } from "../services/alert-matcher";
 
 export type {
+  AvailabilityReportRow,
   CarroHistoryRow,
   CarroRow,
   ListingRow,
@@ -22,6 +25,12 @@ export type {
 export type { CarroData } from "../models/carro";
 
 const PERIODIC_SNAPSHOT_MS = 24 * 60 * 60 * 1000;
+const NON_REACTIVATABLE_STATUSES = new Set([
+  "hidden",
+  "unavailable",
+  "sold",
+  "removed",
+]);
 
 function serializeFeatures(features: CarroData["features"]): string | null {
   if (features == null) return null;
@@ -89,6 +98,7 @@ interface StructuredCarroFields {
   fipeYear?: number;
   fipeRefPeriod?: string;
   fipeDiffPct?: number;
+  publishedAt?: Date | null;
 }
 
 function extractStructuredFields(
@@ -151,6 +161,10 @@ function extractStructuredFields(
       Number.isFinite(features.fipe_diff_pct)
         ? features.fipe_diff_pct
         : undefined,
+    publishedAt: (() => {
+      const iso = parsePublishedDate(features.published_at);
+      return iso ? new Date(iso) : null;
+    })(),
   };
 }
 
@@ -230,6 +244,11 @@ export class CarrosRepository {
     const db = getAdapter();
     const portal = inferPortalName(ref);
 
+    if (await db.isRefBlocked(ref)) {
+      Logger.debug({ ref }, "Skipping blocked/hidden car ref during crawl");
+      return { id: "", ...carroData, ref, skipped: true as const, skipReason: "blocked_ref" };
+    }
+
     const basePayload = {
       textDescription: text_description ?? null,
       features: featuresJson,
@@ -270,6 +289,49 @@ export class CarrosRepository {
         prev = null;
       }
 
+      if (prev?.isHidden) {
+        await db.blockRef(ref, "hidden", existing.id, "crawler_sync").catch(() => undefined);
+        Logger.debug({ ref, id: existing.id }, "Skipping hidden listing during crawl");
+        return {
+          id: existing.id,
+          ...carroData,
+          ref,
+          skipped: true as const,
+          skipReason: "hidden",
+        };
+      }
+
+      if (prev?.listingStatus && NON_REACTIVATABLE_STATUSES.has(prev.listingStatus)) {
+        await db
+          .blockRef(ref, prev.listingStatus, existing.id, "crawler_sync")
+          .catch(() => undefined);
+        Logger.debug(
+          { ref, id: existing.id, status: prev.listingStatus },
+          "Skipping non-reactivatable listing during crawl",
+        );
+        return {
+          id: existing.id,
+          ...carroData,
+          ref,
+          skipped: true as const,
+          skipReason: prev.listingStatus,
+        };
+      }
+
+      if (prev?.listingStatus === "inactive" && (prev.unavailableReportsCount ?? 0) > 0) {
+        Logger.debug(
+          { ref, id: existing.id },
+          "Skipping community-reported inactive listing during crawl",
+        );
+        return {
+          id: existing.id,
+          ...carroData,
+          ref,
+          skipped: true as const,
+          skipReason: "reported_inactive",
+        };
+      }
+
       const prevPrice = prev?.price ?? 0;
       const prevKm = prev?.mileageKm ?? 0;
       const priceChanged =
@@ -282,6 +344,12 @@ export class CarrosRepository {
         prevKm !== structured.mileageKm;
 
       const firstSeenAt = prev?.firstSeenAt ?? prev?.created ?? now;
+      const earliestPublishedAt =
+        prev?.publishedAt && structured.publishedAt
+          ? prev.publishedAt.getTime() <= structured.publishedAt.getTime()
+            ? prev.publishedAt
+            : structured.publishedAt
+          : (prev?.publishedAt ?? structured.publishedAt ?? null);
       const initialPrice =
         prev?.initialPrice && prev.initialPrice > 0
           ? prev.initialPrice
@@ -308,6 +376,8 @@ export class CarrosRepository {
         ...basePayload,
         firstSeenAt,
         lastSeenAt: now,
+        lastVerifiedAt: now,
+        publishedAt: earliestPublishedAt,
         initialPrice,
         lowestPrice,
         highestPrice,
@@ -421,7 +491,7 @@ export class CarrosRepository {
         );
       }
 
-      return { id: existing.id, ...carroData, ref };
+      return { id: existing.id, ...carroData, ref, skipped: false as const };
     }
 
     const id = randomUUID();
@@ -431,6 +501,8 @@ export class CarrosRepository {
       created: now,
       firstSeenAt: now,
       lastSeenAt: now,
+      lastVerifiedAt: now,
+      publishedAt: structured.publishedAt ?? null,
       initialPrice: structured.price,
       lowestPrice: structured.price,
       highestPrice: structured.price,
@@ -520,7 +592,7 @@ export class CarrosRepository {
       );
     }
 
-    return { id, ...carroData, ref };
+    return { id, ...carroData, ref, skipped: false as const };
   }
 
   static async getHistoryByRef(ref: string, limit = 100) {
@@ -531,6 +603,42 @@ export class CarrosRepository {
     return getAdapter().backfillMissingCarroHistory(limit);
   }
 
+  static async getBlockedRefsSet(): Promise<Set<string>> {
+    const refs = await getAdapter().getBlockedRefs();
+    return new Set(refs);
+  }
+
+  static async blockRef(
+    ref: string,
+    reason: string,
+    carroId?: string,
+    createdBy?: string,
+  ): Promise<void> {
+    await getAdapter().blockRef(ref, reason, carroId, createdBy);
+  }
+
+  static async getPendingReports(limit = 100): Promise<AvailabilityReportRow[]> {
+    return getAdapter().getPendingAvailabilityReports(limit);
+  }
+
+  static async resolveReportsByRef(
+    ref: string,
+    status: string,
+    verificationResult: string,
+    verifiedAt = new Date(),
+  ): Promise<number> {
+    return getAdapter().resolveAvailabilityReportsByRef(
+      ref,
+      status,
+      verificationResult,
+      verifiedAt,
+    );
+  }
+
+  static async countReportsForCarro(carroId: string): Promise<number> {
+    return getAdapter().countAvailabilityReportsForCarro(carroId);
+  }
+
   static async getActiveStaleSince(
     seenBefore: Date,
     limit = 100,
@@ -539,11 +647,94 @@ export class CarrosRepository {
     return getAdapter().getActiveCarrosStaleSince(seenBefore, limit, idListing);
   }
 
+  static async getActivePastHardTtl(
+    seenBefore: Date,
+    limit = 500,
+  ): Promise<CarroRow[]> {
+    return getAdapter().getActiveCarrosPastHardTtl(seenBefore, limit);
+  }
+
   static async touchLastSeen(id: string, now = new Date()): Promise<void> {
     await getAdapter().patchCarro(id, {
       lastSeenAt: now,
+      lastVerifiedAt: now,
       updated: now,
     });
+  }
+
+  static async touchVerified(
+    id: string,
+    now = new Date(),
+    alsoTouchLastSeen = false,
+  ): Promise<void> {
+    await getAdapter().patchCarro(id, {
+      lastVerifiedAt: now,
+      ...(alsoTouchLastSeen ? { lastSeenAt: now } : {}),
+      updated: now,
+    });
+  }
+
+  static async markListingUnavailable(
+    carro: CarroRow,
+    reason: string,
+    now = new Date(),
+  ): Promise<void> {
+    const db = getAdapter();
+    await db.patchCarro(carro.id, {
+      listingStatus: "unavailable",
+      unavailableReason: reason,
+      unavailableAt: now,
+      lastVerifiedAt: now,
+      updated: now,
+    });
+    await db
+      .blockRef(carro.ref, reason || "unavailable", carro.id, "availability_check")
+      .catch(() => undefined);
+
+    try {
+      const price = carro.price ?? 0;
+      if (price > 0) {
+        await db.insertCarroHistory({
+          carroId: carro.id,
+          ref: carro.ref,
+          idListing: carro.idListing,
+          portal: inferPortalName(carro.ref),
+          textDescription: carro.textDescription,
+          brand: carro.brand ?? undefined,
+          model: carro.model ?? undefined,
+          version: carro.version ?? undefined,
+          year: carro.year ?? 0,
+          price,
+          mileageKm: carro.mileageKm ?? 0,
+          transmission: carro.transmission ?? undefined,
+          fuel: carro.fuel ?? undefined,
+          engineSize: carro.engineSize ?? undefined,
+          isTurbo: carro.isTurbo,
+          sellerType: carro.sellerType ?? undefined,
+          neighborhood: carro.neighborhood ?? undefined,
+          city: carro.city ?? undefined,
+          state: carro.state ?? undefined,
+          fipePrice: carro.fipePrice ?? undefined,
+          fipeCode: carro.fipeCode ?? undefined,
+          fipeBrand: carro.fipeBrand ?? undefined,
+          fipeModel: carro.fipeModel ?? undefined,
+          fipeYear: carro.fipeYear ?? undefined,
+          fipeRefPeriod: carro.fipeRefPeriod ?? undefined,
+          fipeDiffPct: carro.fipeDiffPct ?? undefined,
+          eventType: "status_change",
+          recordedAt: now,
+        });
+      }
+    } catch (err) {
+      Logger.warn(
+        {
+          err: err instanceof Error ? err.message : String(err),
+          ref: carro.ref,
+          reason,
+        },
+        "Failed to record status_change history snapshot",
+      );
+    }
   }
 
   static async markListingInactive(
@@ -554,6 +745,9 @@ export class CarrosRepository {
     const db = getAdapter();
     await db.patchCarro(carro.id, {
       listingStatus: "inactive",
+      unavailableReason: reason,
+      unavailableAt: now,
+      lastVerifiedAt: now,
       updated: now,
     });
 
@@ -665,7 +859,17 @@ export class CarrosRepository {
   }
 
   static async update(id: string, updateData: Record<string, unknown>) {
-    await getAdapter().patchCarro(id, {
+    const db = getAdapter();
+    const isHidden =
+      typeof updateData.is_hidden === "boolean"
+        ? updateData.is_hidden
+        : undefined;
+    const listingStatus =
+      typeof updateData.listing_status === "string"
+        ? updateData.listing_status
+        : undefined;
+
+    await db.patchCarro(id, {
       textDescription:
         updateData.text_description !== undefined
           ? (updateData.text_description as string | null)
@@ -678,18 +882,35 @@ export class CarrosRepository {
         typeof updateData.is_favorite === "boolean"
           ? updateData.is_favorite
           : undefined,
-      isHidden:
-        typeof updateData.is_hidden === "boolean"
-          ? updateData.is_hidden
-          : undefined,
+      isHidden,
       notes:
         typeof updateData.notes === "string" ? updateData.notes : undefined,
-      listingStatus:
-        typeof updateData.listing_status === "string"
-          ? updateData.listing_status
-          : undefined,
+      listingStatus,
       updated: new Date(),
     });
+
+    if (isHidden !== undefined || listingStatus !== undefined) {
+      const existing = await db.getCarroById(id).catch(() => null);
+      if (existing?.ref) {
+        if (
+          existing.isHidden ||
+          (existing.listingStatus &&
+            NON_REACTIVATABLE_STATUSES.has(existing.listingStatus))
+        ) {
+          await db
+            .blockRef(
+              existing.ref,
+              existing.isHidden ? "hidden" : existing.listingStatus || "hidden",
+              id,
+              "repo_update",
+            )
+            .catch(() => undefined);
+        } else if (!existing.isHidden && existing.listingStatus === "active") {
+          await db.unblockRef(existing.ref).catch(() => undefined);
+        }
+      }
+    }
+
     return { id, ...updateData };
   }
 

@@ -138,3 +138,69 @@ export async function matchListingsFipe(
     return { dataset_available: false, matches: {} };
   }
 }
+
+export interface ReportUnavailablePayload {
+  carro_id: string;
+  car_ref: string;
+  car_title?: string;
+  reason?: 'sold' | 'unavailable' | 'broken_link' | 'invalid';
+  reporter_fingerprint?: string;
+  reporter_user?: string;
+}
+
+export interface ReportUnavailableResponse {
+  action: 'deactivated' | 'queued' | 'queued_live' | 'check_only';
+  url_status: 'active' | 'inactive' | 'unknown';
+  detail: string;
+  report_saved: boolean;
+  reports_count: number;
+}
+
+export interface CheckAvailabilityResponse {
+  url_status: 'active' | 'inactive' | 'unknown';
+  detail: string;
+}
+
+export async function reportListingUnavailable(
+  payload: ReportUnavailablePayload,
+): Promise<ReportUnavailableResponse> {
+  try {
+    const res = await fetch('/api/listings/report-unavailable', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      return {
+        action: 'check_only',
+        url_status: 'unknown',
+        detail: `http_${res.status}`,
+        report_saved: false,
+        reports_count: 0,
+      };
+    }
+    return res.json();
+  } catch {
+    return {
+      action: 'check_only',
+      url_status: 'unknown',
+      detail: 'network_error',
+      report_saved: false,
+      reports_count: 0,
+    };
+  }
+}
+
+export async function checkListingAvailability(
+  url: string,
+): Promise<CheckAvailabilityResponse> {
+  const res = await fetch('/api/listings/check-availability', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url }),
+  });
+  if (!res.ok) {
+    throw new Error(`Falha ao verificar URL (${res.status}).`);
+  }
+  return res.json();
+}

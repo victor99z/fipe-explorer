@@ -12,6 +12,7 @@ import {
   normalizeBrand,
   parseCarText,
 } from "../utils/car-parser";
+import { parsePublishedDate } from "../utils/date";
 import { inferLocationFromUrl } from "../utils/location";
 import { DEFAULT_OLX_CARS_URL } from "../clients/db-adapter";
 import {
@@ -43,6 +44,7 @@ export const OLX_CAR_SELECTORS: DomCardSelectors = {
   details:
     ".olx-adcard__detail, [class*='adcard__detail'], [class*='labels'] span, ul li",
   seller: "[class*='pro'], [data-testid*='pro']",
+  date: 'p.olx-adcard__date, .olx-adcard__date, [data-testid="adcard-date"], [class*="adcard__date"], time',
   image: "img[src], img[data-src]",
 };
 
@@ -157,6 +159,7 @@ export function mapOlxCarCard(
   const loc = parseOlxAddress(raw.address);
   const imageCandidates = raw.images?.length ? raw.images : raw.image ? [raw.image] : [];
   const images = filterOlxCarImages(imageCandidates, baseUrl);
+  const publishedAt = parsePublishedDate(raw.date) ?? undefined;
 
   return {
     ref,
@@ -179,6 +182,7 @@ export function mapOlxCarCard(
       city: loc.city ?? urlLoc.city ?? "Joinville",
       state: loc.state ?? urlLoc.state ?? "SC",
       address: raw.address || undefined,
+      published_at: publishedAt,
       title: raw.title,
     },
     images,
@@ -272,6 +276,18 @@ export function parseOlxNextData(
           ? "Particular"
           : parsed.seller_type;
 
+    const publishedAt =
+      parsePublishedDate(
+        ad.origListTime ??
+          ad.originalDate ??
+          ad.date ??
+          ad.listTime ??
+          ad.publishedAt ??
+          ad.createdAt ??
+          propMap.get("date") ??
+          propMap.get("list_time"),
+      ) ?? undefined;
+
     results.push({
       ref,
       text_description: title,
@@ -307,6 +323,7 @@ export function parseOlxNextData(
           urlLoc.state ??
           "SC",
         address: locationStr || undefined,
+        published_at: publishedAt,
         title,
         listing_code:
           ad.listId !== undefined ? String(ad.listId) : undefined,

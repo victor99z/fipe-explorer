@@ -150,6 +150,11 @@ export interface CarroInsert {
   priceChangesCount?: number;
   lastPriceChangeAt?: Date | null;
   listingStatus?: string;
+  publishedAt?: Date | null;
+  lastVerifiedAt?: Date | null;
+  unavailableReason?: string;
+  unavailableAt?: Date | null;
+  unavailableReportsCount?: number;
 }
 
 export interface CarroUpdate {
@@ -189,6 +194,11 @@ export interface CarroUpdate {
   priceChangesCount?: number;
   lastPriceChangeAt?: Date | null;
   listingStatus?: string;
+  publishedAt?: Date | null;
+  lastVerifiedAt?: Date | null;
+  unavailableReason?: string;
+  unavailableAt?: Date | null;
+  unavailableReportsCount?: number;
 }
 
 export interface CarroFipePatch {
@@ -214,6 +224,10 @@ export interface CarroPatch {
   notes?: string;
   listingStatus?: string;
   lastSeenAt?: Date;
+  lastVerifiedAt?: Date;
+  unavailableReason?: string;
+  unavailableAt?: Date | null;
+  unavailableReportsCount?: number;
   updated: Date;
 }
 
@@ -259,8 +273,27 @@ export interface CarroRow {
   priceChangesCount: number;
   lastPriceChangeAt: Date | null;
   listingStatus: string | null;
+  publishedAt: Date | null;
+  lastVerifiedAt: Date | null;
+  unavailableReason: string | null;
+  unavailableAt: Date | null;
+  unavailableReportsCount: number;
   created: Date | null;
   updated: Date | null;
+}
+
+export interface AvailabilityReportRow {
+  id: string;
+  carroId: string;
+  carRef: string;
+  carTitle: string;
+  reason: string;
+  reporterUser: string;
+  dedupKey: string;
+  status: string;
+  verificationResult: string;
+  verifiedAt: Date | null;
+  created: Date;
 }
 
 export type CarroHistoryEventType =
@@ -469,6 +502,27 @@ export interface DbAdapter {
     limit: number,
     idListing?: string,
   ): Promise<CarroRow[]>;
+  getActiveCarrosPastHardTtl(
+    seenBefore: Date,
+    limit: number,
+  ): Promise<CarroRow[]>;
+  isRefBlocked(ref: string): Promise<boolean>;
+  getBlockedRefs(): Promise<string[]>;
+  blockRef(
+    ref: string,
+    reason: string,
+    carroId?: string,
+    createdBy?: string,
+  ): Promise<void>;
+  unblockRef(ref: string): Promise<void>;
+  getPendingAvailabilityReports(limit: number): Promise<AvailabilityReportRow[]>;
+  resolveAvailabilityReportsByRef(
+    ref: string,
+    status: string,
+    verificationResult: string,
+    verifiedAt: Date,
+  ): Promise<number>;
+  countAvailabilityReportsForCarro(carroId: string): Promise<number>;
   deleteCarro(id: string): Promise<void>;
   deleteAllCarros(): Promise<number>;
   deleteInvalidOlxCarros(): Promise<number>;

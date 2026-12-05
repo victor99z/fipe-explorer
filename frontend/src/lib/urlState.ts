@@ -100,10 +100,11 @@ const VALID_VISIBILITY: readonly VisibilityMode[] = [
 
 const VALID_JOINVILLE_SORTS: readonly SortMode[] = [
   'newest',
+  'published_desc',
   'price_asc',
   'price_desc',
-  'fipe_discount_desc',
   'km_asc',
+  'fipe_discount_desc',
   'year_desc',
   'relevance',
 ];

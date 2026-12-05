@@ -32,6 +32,11 @@ services:
       - HOST=0.0.0.0
       - PORT=8000
       - PARQUET_FILE=/app/data/fipex-prices-enriched.parquet
+      - POCKETBASE_URL=${POCKETBASE_URL:-https://pb.victorbernardes.dev}
+      - POCKETBASE_EMAIL=${POCKETBASE_EMAIL:-}
+      - POCKETBASE_PASSWORD=${POCKETBASE_PASSWORD:-}
+      - POCKETBASE_TOKEN=${POCKETBASE_TOKEN:-}
+      - UNAVAILABLE_REPORT_THRESHOLD=${UNAVAILABLE_REPORT_THRESHOLD:-2}
     volumes:
       # Volume nomeado persistente (compatível com Coolify, Docker Compose e produção)
       - fipex-data:/app/data:ro
@@ -137,6 +142,12 @@ services:
       - POCKETBASE_TOKEN=${POCKETBASE_TOKEN:-}
       - POCKETBASE_UPLOAD_IMAGES=${POCKETBASE_UPLOAD_IMAGES:-true}
       - CRAWLER_INTERVAL_HOURS=${CRAWLER_INTERVAL_HOURS:-6}
+      - STALE_AD_TTL_HOURS=${STALE_AD_TTL_HOURS:-96}
+      - STALE_HARD_TTL_HOURS=${STALE_HARD_TTL_HOURS:-168}
+      - STALE_VERIFY_LIMIT=${STALE_VERIFY_LIMIT:-250}
+      - STALE_PUPPETEER_LIMIT=${STALE_PUPPETEER_LIMIT:-25}
+      - UNAVAILABLE_REPORT_THRESHOLD=${UNAVAILABLE_REPORT_THRESHOLD:-2}
+      - REPORT_POLL_INTERVAL_MINUTES=${REPORT_POLL_INTERVAL_MINUTES:-15}
       - FIPEX_BACKEND_URL=${FIPEX_BACKEND_URL:-http://backend:8000}
     volumes:
       - ./crawler/logs:/app/logs

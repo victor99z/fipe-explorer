@@ -458,7 +458,10 @@ export async function evaluateAlertAgainstCatalog(
   alert: CarAlertItem,
   userId: string,
 ): Promise<{ checked: number; newNotifications: number }> {
-  const clauses: string[] = ['price > 0'];
+  const clauses: string[] = [
+    'price > 0',
+    '(listing_status = "" || listing_status = "active") && is_hidden != true',
+  ];
 
   if (alert.city && alert.city !== 'todas') {
     clauses.push(pb.filter('city ~ {:city}', { city: alert.city }));

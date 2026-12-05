@@ -12,7 +12,10 @@ import {
 import { parseCarJsonLdBlocks } from "../extractors";
 import { resolveScraperForListing } from "../index";
 import { inferLocationFromUrl } from "../../utils/location";
-import { checkListingUrlAvailability } from "../../services/listing-availability";
+import {
+  checkListingUrlAvailability,
+  checkListingUrlAvailabilityDetailed,
+} from "../../services/listing-availability";
 
 describe("OLX carros scraper", () => {
   test("validates OLX car URLs and rejects recommendation/invalid URLs", () => {
@@ -87,6 +90,7 @@ describe("OLX carros scraper", () => {
       price: "R$ 139.900",
       details: "42.000 km Automático Gasolina",
       seller: "Profissional",
+      date: "2026-11-28T14:00:00Z",
       image: "/_next/image?url=https%3A%2F%2Fstatic.olx.com.br%2Fsxp%2Flisting%2Fstores%2Fverified_official_store_icon.webp&w=32&q=70",
       images: [
         "/_next/image?url=https%3A%2F%2Fstatic.olx.com.br%2Fsxp%2Flisting%2Fstores%2Fverified_official_store_icon.webp&w=32&q=70",
@@ -107,6 +111,7 @@ describe("OLX carros scraper", () => {
     expect(mapped?.features.neighborhood).toBe("América");
     expect(mapped?.features.city).toBe("Joinville");
     expect(mapped?.features.seller_type).toBe("Loja");
+    expect(mapped?.features.published_at).toBe("2026-11-28T14:00:00.000Z");
     expect(mapped?.images).toEqual(["https://img.olx.com.br/images/12/123.jpg"]);
   });
 
@@ -119,6 +124,7 @@ describe("OLX carros scraper", () => {
               listId: 998877,
               subject: "Chevrolet Onix Premier 1.0 Turbo 2023",
               price: "R$ 92.500",
+              origListTime: 1796000000,
               url: "https://sc.olx.com.br/norte-de-santa-catarina/autos-e-pecas/carros-vans-e-utilitarios/onix-premier-998877",
               location: "Joinville, Saguaçu - SC",
               professionalAd: false,
@@ -143,6 +149,9 @@ describe("OLX carros scraper", () => {
     expect(items[0]?.features.year).toBe(2023);
     expect(items[0]?.features.mileage_km).toBe(21000);
     expect(items[0]?.features.seller_type).toBe("Particular");
+    expect(items[0]?.features.published_at).toBe(
+      new Date(1796000000 * 1000).toISOString(),
+    );
   });
 });
 
@@ -186,6 +195,7 @@ describe("Webmotors carros scraper", () => {
             SearchResults: [
               {
                 UniqueId: 44332211,
+                PublicationDate: "2026-11-30T10:20:00Z",
                 Specification: {
                   Make: { Value: "JEEP" },
                   Model: { Value: "COMPASS" },
@@ -225,6 +235,7 @@ describe("Webmotors carros scraper", () => {
     expect(items[0]?.features.mileage_km).toBe(28400);
     expect(items[0]?.features.fipe_price).toBe(145000);
     expect(items[0]?.features.neighborhood).toBe("Centro");
+    expect(items[0]?.features.published_at).toBe("2026-11-30T10:20:00.000Z");
     expect(items[0]?.images?.[0]).toContain("image.webmotors.com.br");
   });
 
@@ -239,6 +250,7 @@ describe("Webmotors carros scraper", () => {
               "@type": "Car",
               name: "Hyundai HB20 Comfort 1.0 2021",
               url: "https://www.webmotors.com.br/comprar/hyundai/hb20/2021/123",
+              datePosted: "2026-12-01T12:00:00Z",
               brand: { "@type": "Brand", name: "Hyundai" },
               model: "HB20",
               vehicleModelDate: "2021",
@@ -254,6 +266,7 @@ describe("Webmotors carros scraper", () => {
     expect(items[0]?.features.brand).toBe("Hyundai");
     expect(items[0]?.features.price).toBe(62900);
     expect(items[0]?.features.mileage_km).toBe(45000);
+    expect(items[0]?.features.published_at).toBe("2026-12-01T12:00:00.000Z");
   });
 
   test("resolves regional scrapers and infers Curitiba PR fallback location", () => {
@@ -347,5 +360,31 @@ describe("Webmotors carros scraper", () => {
       }),
     );
     expect(active).toBe("active");
+
+    const olxNotExist = await checkListingUrlAvailabilityDetailed(
+      "https://sc.olx.com.br/d/carros/onix-9999",
+      async () => ({
+        status: 200,
+        url: "https://sc.olx.com.br/d/carros/onix-9999",
+        text: async () => `<html><body>${" ".repeat(220)}Que pena! Esse anúncio não existe mais</body></html>`,
+      }),
+    );
+    expect(olxNotExist).toEqual({
+      status: "inactive",
+      reason: "unavailable_marker",
+    });
+
+    const webmotorsNotFoundSlug = await checkListingUrlAvailabilityDetailed(
+      "https://www.webmotors.com.br/comprar/vw/polo/2022/123",
+      async () => ({
+        status: 200,
+        url: "https://www.webmotors.com.br/veiculo-nao-encontrado",
+        text: async () => `<html><body>${" ".repeat(220)}</body></html>`,
+      }),
+    );
+    expect(webmotorsNotFoundSlug).toEqual({
+      status: "inactive",
+      reason: "redirected_away",
+    });
   });
 });

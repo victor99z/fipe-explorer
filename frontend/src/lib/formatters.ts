@@ -60,6 +60,45 @@ export function formatDateShortBR(iso: string | null | undefined): string {
   });
 }
 
+export function getDaysSinceIso(iso: string | null | undefined): number | null {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  const diffMs = Date.now() - d.getTime();
+  if (diffMs < 0) return 0;
+  return Math.floor(diffMs / 86_400_000);
+}
+
+export function formatPublishedRelativeBR(iso: string | null | undefined): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+
+  const now = new Date();
+  const brtNow = new Date(now.getTime() - 3 * 3_600_000);
+  const brtTarget = new Date(d.getTime() - 3 * 3_600_000);
+  const dayStartNow = Date.UTC(
+    brtNow.getUTCFullYear(),
+    brtNow.getUTCMonth(),
+    brtNow.getUTCDate(),
+  );
+  const dayStartTarget = Date.UTC(
+    brtTarget.getUTCFullYear(),
+    brtTarget.getUTCMonth(),
+    brtTarget.getUTCDate(),
+  );
+  const diffDays = Math.round((dayStartNow - dayStartTarget) / 86_400_000);
+
+  if (diffDays <= 0) return 'hoje';
+  if (diffDays === 1) return 'ontem';
+  if (diffDays < 7) return `há ${diffDays} dias`;
+  if (diffDays < 30) {
+    const weeks = Math.max(1, Math.floor(diffDays / 7));
+    return `há ${weeks} sem.`;
+  }
+  return formatDateShortBR(iso);
+}
+
 export function normalizeSearchText(raw: string | null | undefined): string {
   if (!raw) return '';
   return raw

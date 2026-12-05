@@ -28,6 +28,7 @@ export interface CarFeatures {
   address?: string;
   title?: string;
   listing_code?: string;
+  published_at?: string;
   highlights?: string[];
   [key: string]: unknown;
 }

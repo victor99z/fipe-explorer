@@ -11,6 +11,7 @@ import {
   normalizeBrand,
   parseCarText,
 } from "../utils/car-parser";
+import { parsePublishedDate } from "../utils/date";
 import { inferLocationFromUrl } from "../utils/location";
 import {
   runScraper,
@@ -43,6 +44,7 @@ export const WEBMOTORS_CAR_SELECTORS: DomCardSelectors = {
     "[data-testid*='price'], [class*='Price'], strong:has-text('R$'), h3",
   details: "[class*='Details'], [class*='Spec'], [class*='Info'] span, li",
   seller: "[class*='Seller'], [data-testid*='seller']",
+  date: '[data-testid*="date"], [class*="Date"], time',
   image: "img[src], img[data-src]",
 };
 
@@ -88,6 +90,7 @@ export function mapWebmotorsCarCard(
   const parsed = parseCarText(raw.title, `${raw.details} ${raw.seller}`);
   const loc = parseWebmotorsLocation(raw.address);
   const urlLoc = inferLocationFromUrl(baseUrl);
+  const publishedAt = parsePublishedDate(raw.date) ?? undefined;
 
   return {
     ref,
@@ -109,6 +112,7 @@ export function mapWebmotorsCarCard(
       city: loc.city ?? urlLoc.city ?? "Joinville",
       state: loc.state ?? urlLoc.state ?? "SC",
       address: raw.address || undefined,
+      published_at: publishedAt,
       title: raw.title,
     },
     images: raw.image ? [raw.image] : [],
@@ -321,6 +325,19 @@ export function parseWebmotorsNextData(
         })
       : [];
 
+    const publishedAt =
+      parsePublishedDate(
+        v.PublicationDate ??
+          v.CreatedDate ??
+          v.ListingDate ??
+          v.CreateDate ??
+          v.Date ??
+          v.PublishedAt ??
+          spec.PublicationDate ??
+          spec.CreatedDate ??
+          v.UpdatedDate,
+      ) ?? undefined;
+
     results.push({
       ref,
       text_description: title,
@@ -344,6 +361,7 @@ export function parseWebmotorsNextData(
         neighborhood,
         city,
         state,
+        published_at: publishedAt,
         title,
         listing_code:
           v.UniqueId !== undefined
