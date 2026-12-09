@@ -88,6 +88,32 @@ export interface CarAvailabilityReportRecord {
   updated: string;
 }
 
+export interface CarVerificationQueueRecord {
+  id: string;
+  carro_id: string;
+  car_ref: string;
+  car_title: string;
+  portal: string;
+  city: string;
+  price: number;
+  stale_days: number;
+  status: string;
+  source: string;
+  priority: number;
+  attempts: number;
+  max_attempts: number;
+  last_result: string;
+  last_reason: string;
+  last_error: string;
+  enqueued_at: string;
+  next_attempt_at: string;
+  locked_at: string;
+  last_attempt_at: string;
+  completed_at: string;
+  created: string;
+  updated: string;
+}
+
 export interface CarroHistoryRecord {
   id: string;
   carro_id: string;

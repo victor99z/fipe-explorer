@@ -70,7 +70,7 @@ export interface JoinvilleUrlState {
 
 export type HistorySubTab = 'ads' | 'timeline' | 'breakdown';
 export type HistoryStatusFilter = 'all' | 'active' | 'inactive';
-export type AdminUrlTab = 'overview' | 'crawler' | 'cars' | 'users' | 'alerts';
+export type AdminUrlTab = 'overview' | 'crawler' | 'verification' | 'cars' | 'users' | 'alerts';
 
 export interface ModelHistoryUrlState {
   search: string;
@@ -118,6 +118,7 @@ const VALID_HISTORY_STATUS: readonly HistoryStatusFilter[] = [
 const VALID_ADMIN_TABS: readonly AdminUrlTab[] = [
   'overview',
   'crawler',
+  'verification',
   'cars',
   'users',
   'alerts',

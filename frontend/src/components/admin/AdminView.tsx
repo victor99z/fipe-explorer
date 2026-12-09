@@ -8,15 +8,18 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Clock,
   Database,
   ExternalLink,
   Eye,
   EyeOff,
   History,
+  ListChecks,
   Loader2,
   Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
   ScrollText,
   Search,
   Shield,
@@ -32,15 +35,23 @@ import {
   createAdminSource,
   deleteAdminCarro,
   deleteAdminSource,
+  deleteVerificationQueueItem,
+  enqueueAllStaleCarsForVerification,
+  enqueueCarForVerification,
   fetchAdminAlerts,
   fetchAdminAvailabilityReports,
   fetchAdminCarros,
   fetchAdminDashboardStats,
   fetchAdminSources,
   fetchAdminUsers,
+  fetchAdminVerificationQueue,
+  fetchAdminVerificationQueueSummary,
   fetchCrawlerLogs,
   fetchCrawlerRuns,
+  requeueAllNeedsReview,
+  requeueVerificationItem,
   resolveAdminAvailabilityReport,
+  resolveVerificationQueueItem,
   toggleAdminCarHidden,
   updateAdminCarro,
   updateAdminSource,
@@ -52,11 +63,14 @@ import {
   type AdminDashboardStats,
   type AdminSourceItem,
   type AdminUserItem,
+  type AdminVerificationQueueItem,
+  type AdminVerificationQueueSummary,
 } from '../../services/admin';
 import { checkListingAvailability } from '../../services/api';
 import {
   DEFAULT_POCKETBASE_URL,
   isRequestAbortError,
+  STALE_VERIFICATION_DAYS,
   type CarListingItem,
 } from '../../services/pocketbase';
 import {
@@ -165,26 +179,43 @@ export default function AdminView({ onInspectModelHistory }: AdminViewProps) {
     delayMs: '2500',
   });
 
+  // Verification Queue
+  const [queueItems, setQueueItems] = useState<AdminVerificationQueueItem[]>([]);
+  const [queueSummary, setQueueSummary] = useState<AdminVerificationQueueSummary | null>(null);
+  const [queuePage, setQueuePage] = useState(1);
+  const [queueTotalPages, setQueueTotalPages] = useState(1);
+  const [queueTotal, setQueueTotal] = useState(0);
+  const [queueSearch, setQueueSearch] = useState('');
+  const [queueStatusFilter, setQueueStatusFilter] = useState('all');
+  const [queueLoading, setQueueLoading] = useState(false);
+  const [checkingQueueItemId, setCheckingQueueItemId] = useState<string | null>(null);
+  const [queueLiveChecks, setQueueLiveChecks] = useState<
+    Record<string, { url_status: string; detail: string }>
+  >({});
+
   // Users
   const [users, setUsers] = useState<AdminUserItem[]>([]);
   const [usersPage, setUsersPage] = useState(1);
   const [usersTotalPages, setUsersTotalPages] = useState(1);
   const [userSearch, setUserSearch] = useState('');
-  const lastAdminSearchRef = useRef({ carSearch: '', userSearch: '' });
+  const lastAdminSearchRef = useRef({ carSearch: '', userSearch: '', queueSearch: '' });
   const handleAdminSearchCommit = useCallback(
-    (next: { carSearch: string; userSearch: string }) => {
+    (next: { carSearch: string; userSearch: string; queueSearch: string }) => {
       if (lastAdminSearchRef.current.carSearch !== next.carSearch) {
         setCarsPage(1);
       }
       if (lastAdminSearchRef.current.userSearch !== next.userSearch) {
         setUsersPage(1);
       }
+      if (lastAdminSearchRef.current.queueSearch !== next.queueSearch) {
+        setQueuePage(1);
+      }
       lastAdminSearchRef.current = next;
     },
     [],
   );
   const [debouncedAdminSearch, flushAdminSearch] = useDebouncedFields(
-    { carSearch, userSearch },
+    { carSearch, userSearch, queueSearch },
     FILTER_DEBOUNCE_MS,
     handleAdminSearchCommit,
   );
@@ -269,6 +300,42 @@ export default function AdminView({ onInspectModelHistory }: AdminViewProps) {
     [pb, usersPage, debouncedAdminSearch.userSearch],
   );
 
+  const loadVerificationQueue = useCallback(
+    async (signal?: AbortSignal) => {
+      setQueueLoading(true);
+      try {
+        const [res, summary] = await Promise.all([
+          fetchAdminVerificationQueue(
+            pb,
+            {
+              page: queuePage,
+              perPage: 20,
+              status: queueStatusFilter,
+              search: debouncedAdminSearch.queueSearch,
+            },
+            signal,
+          ),
+          fetchAdminVerificationQueueSummary(pb),
+        ]);
+        if (signal?.aborted) return;
+        setQueueItems(res.items);
+        setQueueTotal(res.totalItems);
+        setQueueTotalPages(res.totalPages);
+        setQueueSummary(summary);
+      } catch (err) {
+        if (signal?.aborted || isRequestAbortError(err)) return;
+        setError(
+          err instanceof Error
+            ? err.message
+            : 'Falha ao carregar fila de verificação.',
+        );
+      } finally {
+        if (!signal?.aborted) setQueueLoading(false);
+      }
+    },
+    [pb, queuePage, queueStatusFilter, debouncedAdminSearch.queueSearch],
+  );
+
   const loadAlerts = useCallback(async () => {
     const list = await fetchAdminAlerts(pb);
     setSystemAlerts(list);
@@ -282,13 +349,14 @@ export default function AdminView({ onInspectModelHistory }: AdminViewProps) {
   useEffect(() => {
     if (!isAuthenticated || !isAdmin) return;
     const controller = new AbortController();
+    if (activeTab === 'verification') void loadVerificationQueue(controller.signal);
     if (activeTab === 'cars') void loadCars(controller.signal);
     if (activeTab === 'users') void loadUsers(controller.signal);
     if (activeTab === 'alerts') void loadAlerts();
     return () => {
       controller.abort();
     };
-  }, [isAuthenticated, isAdmin, activeTab, loadCars, loadUsers, loadAlerts]);
+  }, [isAuthenticated, isAdmin, activeTab, loadVerificationQueue, loadCars, loadUsers, loadAlerts]);
 
   if (!isAuthenticated || !isAdmin) {
     return (
@@ -420,6 +488,147 @@ export default function AdminView({ onInspectModelHistory }: AdminViewProps) {
       await loadOverviewAndCrawler();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao processar aviso.');
+    } finally {
+      setBusyAction(false);
+    }
+  }
+
+  async function handleEnqueueAllStale() {
+    setBusyAction(true);
+    setError(null);
+    try {
+      const res = await enqueueAllStaleCarsForVerification(
+        pb,
+        STALE_VERIFICATION_DAYS,
+        200,
+      );
+      showNotice(
+        `${res.scanned} anúncio(s) sem verificação verificados: ${res.enqueued} enfileirado(s), ${res.skipped} já na fila/revisão.`,
+      );
+      await loadVerificationQueue();
+      await loadOverviewAndCrawler();
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Erro ao enfileirar anúncios sem verificação.',
+      );
+    } finally {
+      setBusyAction(false);
+    }
+  }
+
+  async function handleRequeueAllNeedsReview() {
+    setBusyAction(true);
+    setError(null);
+    try {
+      const count = await requeueAllNeedsReview(pb);
+      showNotice(
+        count > 0
+          ? `${count} anúncio(s) em revisão manual reenfileirado(s) com prioridade alta.`
+          : 'Nenhum anúncio em revisão manual para reenfileirar.',
+      );
+      await loadVerificationQueue();
+      await loadOverviewAndCrawler();
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Erro ao reenfileirar itens em revisão manual.',
+      );
+    } finally {
+      setBusyAction(false);
+    }
+  }
+
+  async function handleCheckQueueItemLive(item: AdminVerificationQueueItem) {
+    setCheckingQueueItemId(item.id);
+    try {
+      const res = await checkListingAvailability(item.carRef);
+      setQueueLiveChecks((prev) => ({ ...prev, [item.id]: res }));
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Falha ao testar URL do anúncio.',
+      );
+    } finally {
+      setCheckingQueueItemId(null);
+    }
+  }
+
+  async function handleRequeueItem(item: AdminVerificationQueueItem) {
+    setBusyAction(true);
+    try {
+      await requeueVerificationItem(pb, item.id);
+      showNotice(`"${item.carTitle}" reenfileirado com prioridade alta.`);
+      await loadVerificationQueue();
+      await loadOverviewAndCrawler();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao reenfileirar anúncio.',
+      );
+    } finally {
+      setBusyAction(false);
+    }
+  }
+
+  async function handleResolveQueueItem(
+    item: AdminVerificationQueueItem,
+    action: 'confirm_unavailable' | 'confirm_active',
+  ) {
+    setBusyAction(true);
+    try {
+      await resolveVerificationQueueItem(pb, item, action);
+      showNotice(
+        action === 'confirm_unavailable'
+          ? 'Anúncio desativado no site e bloqueado no crawler.'
+          : 'Anúncio confirmado como ativo e verificação renovada.',
+      );
+      await loadVerificationQueue();
+      await loadOverviewAndCrawler();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao resolver item da fila.',
+      );
+    } finally {
+      setBusyAction(false);
+    }
+  }
+
+  async function handleDeleteQueueItem(item: AdminVerificationQueueItem) {
+    setBusyAction(true);
+    try {
+      await deleteVerificationQueueItem(pb, item.id);
+      showNotice('Registro removido da fila de verificação.');
+      await loadVerificationQueue();
+      await loadOverviewAndCrawler();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Erro ao remover item da fila.',
+      );
+    } finally {
+      setBusyAction(false);
+    }
+  }
+
+  async function handleEnqueueSingleCar(car: CarListingItem) {
+    setBusyAction(true);
+    try {
+      const action = await enqueueCarForVerification(pb, car, 'admin_manual');
+      showNotice(
+        action === 'created'
+          ? `"${car.title}" enviado para a fila de verificação.`
+          : `"${car.title}" atualizado na fila de verificação com prioridade alta.`,
+      );
+      await loadOverviewAndCrawler();
+      if (activeTab === 'verification') {
+        await loadVerificationQueue();
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Erro ao enviar anúncio para a fila de verificação.',
+      );
     } finally {
       setBusyAction(false);
     }
@@ -577,6 +786,7 @@ export default function AdminView({ onInspectModelHistory }: AdminViewProps) {
           [
             { id: 'overview', label: 'Visão Geral', icon: Activity },
             { id: 'crawler', label: 'Fontes & Crawler', icon: ScrollText },
+            { id: 'verification', label: 'Fila de Verificação', icon: ListChecks },
             { id: 'cars', label: 'Anúncios', icon: Car },
             { id: 'users', label: 'Usuários', icon: Users },
             { id: 'alerts', label: 'Alertas', icon: Bell },
@@ -584,6 +794,9 @@ export default function AdminView({ onInspectModelHistory }: AdminViewProps) {
         ).map((tab) => {
           const Icon = tab.icon;
           const selected = activeTab === tab.id;
+          const queueBadgeCount =
+            (stats?.verificationPendingCount ?? 0) +
+            (stats?.verificationNeedsReviewCount ?? 0);
           return (
             <button
               key={tab.id}
@@ -599,6 +812,11 @@ export default function AdminView({ onInspectModelHistory }: AdminViewProps) {
             >
               <Icon className="w-3.5 h-3.5" aria-hidden="true" />
               <span>{tab.label}</span>
+              {tab.id === 'verification' && queueBadgeCount > 0 && (
+                <span className="inline-flex items-center justify-center min-w-[18px] h-4 px-1.5 rounded-full text-[10px] font-semibold tabular-nums bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30">
+                  {queueBadgeCount.toLocaleString('pt-BR')}
+                </span>
+              )}
             </button>
           );
         })}
@@ -618,6 +836,15 @@ export default function AdminView({ onInspectModelHistory }: AdminViewProps) {
               <p className="text-[11px] text-[#707070] dark:text-[#a1a1aa] tabular-nums">
                 {stats?.activeCarros ?? 0} ativos • {stats?.inactiveCarros ?? 0} encerrados/ocultos •{' '}
                 {stats?.blockedRefsCount ?? 0} bloqueios
+              </p>
+              <p className="text-[11px] text-[#707070] dark:text-[#a1a1aa] tabular-nums">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('verification')}
+                  className="underline hover:text-[#3ecf8e] cursor-pointer"
+                >
+                  {(stats?.staleAdsCount ?? 0).toLocaleString('pt-BR')} sem verif. ≥ {STALE_VERIFICATION_DAYS}d
+                </button>
               </p>
             </div>
 
@@ -658,6 +885,18 @@ export default function AdminView({ onInspectModelHistory }: AdminViewProps) {
                   {stats?.pendingReportsCount ?? 0} aviso(s) pendente(s)
                 </span>
               </p>
+              <p className="text-[11px] text-[#707070] dark:text-[#a1a1aa] tabular-nums">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('verification')}
+                  className="underline hover:text-[#3ecf8e] cursor-pointer"
+                >
+                  {stats?.verificationPendingCount ?? 0} na fila •{' '}
+                  <span className={stats?.verificationNeedsReviewCount ? 'text-amber-700 dark:text-amber-300 font-semibold' : ''}>
+                    {stats?.verificationNeedsReviewCount ?? 0} revisão manual
+                  </span>
+                </button>
+              </p>
             </div>
           </div>
 
@@ -682,6 +921,14 @@ export default function AdminView({ onInspectModelHistory }: AdminViewProps) {
                   <History className="w-3.5 h-3.5" aria-hidden="true" />
                 )}
                 <span>Sincronizar histórico inicial (carros_history)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('verification')}
+                className="h-8 inline-flex items-center gap-1.5 px-3.5 rounded-[6px] border border-[#dfdfdf] dark:border-[#27272a] bg-[#fafafa] dark:bg-[#121212] hover:border-[#3ecf8e]/50 text-xs font-medium cursor-pointer"
+              >
+                <ListChecks className="w-3.5 h-3.5 text-[#3ecf8e]" aria-hidden="true" />
+                <span>Abrir Fila de Verificação</span>
               </button>
             </div>
           </section>
@@ -962,7 +1209,444 @@ export default function AdminView({ onInspectModelHistory }: AdminViewProps) {
         </div>
       )}
 
-      {/* TAB 3: Cars moderation */}
+      {/* TAB 3: Verification Queue */}
+      {activeTab === 'verification' && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+            <button
+              type="button"
+              onClick={() => {
+                setCarStatusFilter('stale');
+                setCarsPage(1);
+                setActiveTab('cars');
+              }}
+              className="text-left rounded-xl border border-[#ededed] dark:border-[#27272a] bg-[#ffffff] dark:bg-[#18181b] hover:border-[#3ecf8e]/50 p-3.5 space-y-1 transition-colors cursor-pointer"
+            >
+              <span className="text-[11px] uppercase tracking-wider text-[#707070] dark:text-[#a1a1aa]">
+                Sem verificação ≥ {STALE_VERIFICATION_DAYS}d
+              </span>
+              <p className="text-xl font-bold tabular-nums text-amber-700 dark:text-amber-300">
+                {(queueSummary?.staleEligibleCount ?? stats?.staleAdsCount ?? 0).toLocaleString('pt-BR')}
+              </p>
+              <span className="block text-[10px] text-[#707070] dark:text-[#a1a1aa]">
+                Ver anúncios elegíveis
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setQueueStatusFilter('queued');
+                setQueuePage(1);
+              }}
+              className={`text-left rounded-xl border p-3.5 space-y-1 transition-colors cursor-pointer ${
+                queueStatusFilter === 'queued'
+                  ? 'border-[#3ecf8e] bg-[#3ecf8e]/10'
+                  : 'border-[#ededed] dark:border-[#27272a] bg-[#ffffff] dark:bg-[#18181b] hover:border-[#3ecf8e]/50'
+              }`}
+            >
+              <span className="text-[11px] uppercase tracking-wider text-[#707070] dark:text-[#a1a1aa]">
+                Na fila (pendentes/proc.)
+              </span>
+              <p className="text-xl font-bold tabular-nums">
+                {((queueSummary?.pending ?? 0) + (queueSummary?.processing ?? 0)).toLocaleString('pt-BR')}
+              </p>
+              <span className="block text-[10px] text-[#707070] dark:text-[#a1a1aa] tabular-nums">
+                {queueSummary?.pending ?? 0} pend. • {queueSummary?.processing ?? 0} proc.
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setQueueStatusFilter('needs_review');
+                setQueuePage(1);
+              }}
+              className={`text-left rounded-xl border p-3.5 space-y-1 transition-colors cursor-pointer ${
+                queueStatusFilter === 'needs_review'
+                  ? 'border-amber-500 bg-amber-500/15'
+                  : (queueSummary?.needsReview ?? 0) > 0
+                    ? 'border-amber-500/40 bg-amber-500/5 hover:border-amber-500'
+                    : 'border-[#ededed] dark:border-[#27272a] bg-[#ffffff] dark:bg-[#18181b] hover:border-[#3ecf8e]/50'
+              }`}
+            >
+              <span className="text-[11px] uppercase tracking-wider text-[#707070] dark:text-[#a1a1aa]">
+                Revisão manual
+              </span>
+              <p
+                className={`text-xl font-bold tabular-nums ${
+                  (queueSummary?.needsReview ?? 0) > 0
+                    ? 'text-amber-700 dark:text-amber-300'
+                    : ''
+                }`}
+              >
+                {(queueSummary?.needsReview ?? 0).toLocaleString('pt-BR')}
+              </p>
+              <span className="block text-[10px] text-[#707070] dark:text-[#a1a1aa]">
+                Bloqueios / inconclusivos
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setQueueStatusFilter('deactivated');
+                setQueuePage(1);
+              }}
+              className={`text-left rounded-xl border p-3.5 space-y-1 transition-colors cursor-pointer ${
+                queueStatusFilter === 'deactivated'
+                  ? 'border-rose-500 bg-rose-500/10'
+                  : 'border-[#ededed] dark:border-[#27272a] bg-[#ffffff] dark:bg-[#18181b] hover:border-[#3ecf8e]/50'
+              }`}
+            >
+              <span className="text-[11px] uppercase tracking-wider text-[#707070] dark:text-[#a1a1aa]">
+                Desativados
+              </span>
+              <p className="text-xl font-bold tabular-nums text-rose-600 dark:text-rose-300">
+                {(queueSummary?.deactivated ?? 0).toLocaleString('pt-BR')}
+              </p>
+              <span className="block text-[10px] text-[#707070] dark:text-[#a1a1aa]">
+                Removidos do site
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setQueueStatusFilter('verified_active');
+                setQueuePage(1);
+              }}
+              className={`text-left rounded-xl border p-3.5 space-y-1 transition-colors cursor-pointer ${
+                queueStatusFilter === 'verified_active'
+                  ? 'border-[#3ecf8e] bg-[#3ecf8e]/10'
+                  : 'border-[#ededed] dark:border-[#27272a] bg-[#ffffff] dark:bg-[#18181b] hover:border-[#3ecf8e]/50'
+              }`}
+            >
+              <span className="text-[11px] uppercase tracking-wider text-[#707070] dark:text-[#a1a1aa]">
+                Confirmados ativos
+              </span>
+              <p className="text-xl font-bold tabular-nums text-[#15803d] dark:text-[#3ecf8e]">
+                {(queueSummary?.verifiedActive ?? 0).toLocaleString('pt-BR')}
+              </p>
+              <span className="block text-[10px] text-[#707070] dark:text-[#a1a1aa]">
+                Verificação renovada
+              </span>
+            </button>
+          </div>
+
+          <div className="flex flex-col lg:flex-row lg:items-center gap-2">
+            <div className="relative flex-1">
+              <Search className="w-3.5 h-3.5 text-[#707070] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
+              <input
+                type="text"
+                aria-label="Buscar anúncios na fila de verificação"
+                value={queueSearch}
+                onChange={(e) => setQueueSearch(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    flushAdminSearch({ carSearch, userSearch, queueSearch });
+                  }
+                }}
+                placeholder="Buscar na fila por modelo, URL, cidade, portal..."
+                className="w-full h-8 pl-8 pr-3 rounded-[6px] border border-[#dfdfdf] dark:border-[#27272a] bg-[#ffffff] dark:bg-[#121212] text-xs"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                aria-label="Filtrar status da fila de verificação"
+                value={queueStatusFilter}
+                onChange={(e) => {
+                  setQueueStatusFilter(e.target.value);
+                  setQueuePage(1);
+                }}
+                className="h-8 px-2.5 rounded-[6px] border border-[#dfdfdf] dark:border-[#27272a] bg-[#ffffff] dark:bg-[#121212] text-xs"
+              >
+                <option value="all">Todos os status ({queueTotal.toLocaleString('pt-BR')})</option>
+                <option value="queued">Na fila (pendentes/proc.)</option>
+                <option value="needs_review">Revisão manual</option>
+                <option value="pending">Pendentes</option>
+                <option value="processing">Processando</option>
+                <option value="deactivated">Desativados</option>
+                <option value="verified_active">Confirmados ativos</option>
+              </select>
+
+              <button
+                type="button"
+                disabled={busyAction}
+                onClick={() => void handleEnqueueAllStale()}
+                className="h-8 inline-flex items-center gap-1.5 px-3 rounded-[6px] bg-[#3ecf8e] hover:bg-[#24b47e] text-[#171717] text-xs font-semibold cursor-pointer disabled:opacity-60"
+              >
+                {busyAction ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Clock className="w-3.5 h-3.5" aria-hidden="true" />
+                )}
+                <span>Enfileirar sem verificação (≥ {STALE_VERIFICATION_DAYS}d)</span>
+              </button>
+
+              {(queueSummary?.needsReview ?? 0) > 0 && (
+                <button
+                  type="button"
+                  disabled={busyAction}
+                  onClick={() => void handleRequeueAllNeedsReview()}
+                  className="h-8 inline-flex items-center gap-1.5 px-3 rounded-[6px] border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 text-amber-700 dark:text-amber-300 text-xs font-medium cursor-pointer disabled:opacity-60"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Reenfileirar revisão manual</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                disabled={queueLoading}
+                onClick={() => void loadVerificationQueue()}
+                aria-label="Atualizar fila de verificação"
+                className="h-8 inline-flex items-center gap-1.5 px-3 rounded-[6px] border border-[#dfdfdf] dark:border-[#27272a] bg-[#ffffff] dark:bg-[#121212] text-xs font-medium cursor-pointer disabled:opacity-60"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 text-[#3ecf8e] ${queueLoading ? 'animate-spin' : ''}`} aria-hidden="true" />
+                <span>Atualizar</span>
+              </button>
+            </div>
+          </div>
+
+          <div
+            tabIndex={0}
+            role="region"
+            aria-label="Fila de verificação de anúncios"
+            className="rounded-xl border border-[#ededed] dark:border-[#27272a] bg-[#ffffff] dark:bg-[#18181b] overflow-auto max-h-[580px] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#3ecf8e]"
+          >
+            <table className="w-full min-w-[900px] text-xs text-left border-collapse">
+              <thead className="sticky top-0 z-10 bg-[#fafafa] dark:bg-[#171717] border-b border-[#ededed] dark:border-[#27272a] text-[10px] uppercase text-[#707070] dark:text-[#a1a1aa]">
+                <tr>
+                  <th scope="col" className="px-3.5 py-2.5 font-medium">Veículo</th>
+                  <th scope="col" className="px-3.5 py-2.5 font-medium">Status</th>
+                  <th scope="col" className="px-3.5 py-2.5 font-medium">Tentativas</th>
+                  <th scope="col" className="px-3.5 py-2.5 font-medium">Diagnóstico</th>
+                  <th scope="col" className="px-3.5 py-2.5 font-medium">Atualizado</th>
+                  <th scope="col" className="px-3.5 py-2.5 text-right font-medium">Ações</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#ededed] dark:divide-[#27272a]">
+                {queueItems.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="px-4 py-8 text-center text-[#707070] dark:text-[#a1a1aa]">
+                      {queueLoading
+                        ? 'Carregando fila de verificação...'
+                        : 'Nenhum item encontrado na fila de verificação.'}
+                    </td>
+                  </tr>
+                ) : (
+                  queueItems.map((item) => {
+                    const live = queueLiveChecks[item.id];
+                    const isChecking = checkingQueueItemId === item.id;
+                    const statusStyle =
+                      item.status === 'deactivated'
+                        ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/40'
+                        : item.status === 'verified_active'
+                          ? 'bg-[#3ecf8e]/15 text-[#15803d] dark:text-[#3ecf8e] border-[#3ecf8e]/40'
+                          : item.status === 'needs_review'
+                            ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/40'
+                            : item.status === 'processing'
+                              ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/40'
+                              : 'bg-[#fafafa] dark:bg-[#121212] text-[#707070] dark:text-[#a1a1aa] border-[#dfdfdf] dark:border-[#27272a]';
+
+                    const statusLabel =
+                      item.status === 'deactivated'
+                        ? 'desativado'
+                        : item.status === 'verified_active'
+                          ? 'ativo'
+                          : item.status === 'needs_review'
+                            ? 'revisão manual'
+                            : item.status === 'processing'
+                              ? 'verificando'
+                              : 'pendente';
+
+                    return (
+                      <tr key={item.id} className="hover:bg-[#fafafa] dark:hover:bg-[#141416]">
+                        <td className="px-3.5 py-2.5 max-w-[300px]">
+                          <p className="font-medium truncate">{item.carTitle}</p>
+                          <p className="text-[10px] text-[#707070] dark:text-[#a1a1aa] tabular-nums">
+                            {item.portal}
+                            {item.city ? ` • ${item.city}` : ''}
+                            {item.price > 0 ? ` • ${formatBRL(item.price)}` : ''}
+                          </p>
+                          <a
+                            href={item.carRef}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-[10px] text-[#707070] dark:text-[#a1a1aa] underline hover:text-[#3ecf8e] max-w-full truncate"
+                          >
+                            <span className="truncate">{item.carRef}</span>
+                            <ExternalLink className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                          </a>
+                        </td>
+
+                        <td className="px-3.5 py-2.5">
+                          <div className="flex flex-wrap items-center gap-1">
+                            <span
+                              className={`inline-flex items-center h-5 px-1.5 rounded-[4px] text-[10px] font-medium border ${statusStyle}`}
+                            >
+                              {statusLabel}
+                            </span>
+                            <span className="inline-flex items-center h-5 px-1.5 rounded-[4px] text-[10px] font-medium bg-[#fafafa] dark:bg-[#121212] text-[#707070] dark:text-[#a1a1aa] border border-[#dfdfdf] dark:border-[#27272a]">
+                              {item.source === 'admin_manual'
+                                ? 'manual'
+                                : item.source === 'user_report'
+                                  ? 'aviso'
+                                  : 'auto'}
+                            </span>
+                            {item.staleDays > 0 && (
+                              <span className="inline-flex items-center h-5 px-1.5 rounded-[4px] text-[10px] font-medium tabular-nums bg-amber-500/10 text-amber-700 dark:text-amber-300 border border-amber-500/30">
+                                há {item.staleDays}d
+                              </span>
+                            )}
+                          </div>
+                        </td>
+
+                        <td className="px-3.5 py-2.5 tabular-nums">
+                          <span className="font-medium">
+                            {item.attempts}/{item.maxAttempts}
+                          </span>
+                          {item.status === 'pending' && item.nextAttemptAt && (
+                            <span className="block text-[10px] text-[#707070] dark:text-[#a1a1aa]">
+                              Próx: {formatDateTimeBR(item.nextAttemptAt)}
+                            </span>
+                          )}
+                        </td>
+
+                        <td className="px-3.5 py-2.5 max-w-[230px]">
+                          <div className="space-y-1">
+                            {item.lastReason ? (
+                              <span className="inline-flex items-center h-5 px-1.5 rounded-[4px] text-[10px] font-mono bg-[#fafafa] dark:bg-[#121212] text-[#52525b] dark:text-[#d4d4d8] border border-[#dfdfdf] dark:border-[#27272a]">
+                                {item.lastReason}
+                              </span>
+                            ) : (
+                              <span className="text-[11px] text-[#9a9a9a]">—</span>
+                            )}
+                            {item.lastError && (
+                              <p
+                                title={item.lastError}
+                                className="text-[10px] text-[#707070] dark:text-[#a1a1aa] truncate"
+                              >
+                                {item.lastError}
+                              </p>
+                            )}
+                            {live && (
+                              <span
+                                className={`inline-flex items-center h-5 px-1.5 rounded-[4px] text-[10px] font-medium border ${
+                                  live.url_status === 'inactive'
+                                    ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/40'
+                                    : live.url_status === 'active'
+                                      ? 'bg-[#3ecf8e]/15 text-[#15803d] dark:text-[#3ecf8e] border-[#3ecf8e]/40'
+                                      : 'bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/30'
+                                }`}
+                              >
+                                Ao vivo: {live.url_status} ({live.detail})
+                              </span>
+                            )}
+                          </div>
+                        </td>
+
+                        <td className="px-3.5 py-2.5 tabular-nums text-[11px] text-[#707070] dark:text-[#a1a1aa]">
+                          {formatDateTimeBR(item.updated || item.enqueuedAt || item.created)}
+                        </td>
+
+                        <td className="px-3.5 py-2.5 text-right">
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              title="Testar URL ao vivo"
+                              aria-label={`Testar URL de ${item.carTitle}`}
+                              disabled={isChecking || busyAction}
+                              onClick={() => void handleCheckQueueItemLive(item)}
+                              className="h-7 w-7 inline-flex items-center justify-center rounded-[5px] border border-[#dfdfdf] dark:border-[#27272a] bg-[#fafafa] dark:bg-[#121212] hover:border-[#3ecf8e]/50 cursor-pointer disabled:opacity-50"
+                            >
+                              {isChecking ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                              ) : (
+                                <RefreshCw className="w-3.5 h-3.5 text-[#3ecf8e]" aria-hidden="true" />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              title="Reenfileirar com prioridade alta"
+                              aria-label={`Reenfileirar ${item.carTitle}`}
+                              disabled={busyAction}
+                              onClick={() => void handleRequeueItem(item)}
+                              className="h-7 w-7 inline-flex items-center justify-center rounded-[5px] border border-[#dfdfdf] dark:border-[#27272a] hover:border-[#3ecf8e]/50 cursor-pointer disabled:opacity-50"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              title="Confirmar indisponível e desativar no site"
+                              aria-label={`Desativar ${item.carTitle}`}
+                              disabled={busyAction}
+                              onClick={() => void handleResolveQueueItem(item, 'confirm_unavailable')}
+                              className="h-7 w-7 inline-flex items-center justify-center rounded-[5px] border border-rose-500/40 bg-rose-500/10 text-rose-600 dark:text-rose-300 hover:bg-rose-500/20 cursor-pointer disabled:opacity-50"
+                            >
+                              <Ban className="w-3.5 h-3.5" aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              title="Confirmar ativo e renovar verificação"
+                              aria-label={`Confirmar ativo ${item.carTitle}`}
+                              disabled={busyAction}
+                              onClick={() => void handleResolveQueueItem(item, 'confirm_active')}
+                              className="h-7 w-7 inline-flex items-center justify-center rounded-[5px] border border-[#3ecf8e]/40 bg-[#3ecf8e]/10 text-[#15803d] dark:text-[#3ecf8e] hover:bg-[#3ecf8e]/20 cursor-pointer disabled:opacity-50"
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              title="Remover da fila"
+                              aria-label={`Remover ${item.carTitle} da fila`}
+                              disabled={busyAction}
+                              onClick={() => void handleDeleteQueueItem(item)}
+                              className="h-7 w-7 inline-flex items-center justify-center rounded-[5px] border border-[#dfdfdf] dark:border-[#27272a] text-rose-600 hover:border-rose-500/40 cursor-pointer disabled:opacity-50"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          {queueTotalPages > 1 && (
+            <div className="flex items-center justify-center gap-2">
+              <button
+                type="button"
+                disabled={queuePage <= 1}
+                onClick={() => setQueuePage((p) => Math.max(1, p - 1))}
+                className="h-8 inline-flex items-center gap-1 px-3 rounded-[6px] border border-[#dfdfdf] dark:border-[#27272a] text-xs cursor-pointer disabled:opacity-50"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Anterior</span>
+              </button>
+              <span className="text-xs tabular-nums text-[#707070]">
+                Página {queuePage} de {queueTotalPages}
+              </span>
+              <button
+                type="button"
+                disabled={queuePage >= queueTotalPages}
+                onClick={() => setQueuePage((p) => Math.min(queueTotalPages, p + 1))}
+                className="h-8 inline-flex items-center gap-1 px-3 rounded-[6px] border border-[#dfdfdf] dark:border-[#27272a] text-xs cursor-pointer disabled:opacity-50"
+              >
+                <span>Próxima</span>
+                <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 4: Cars moderation */}
       {activeTab === 'cars' && (
         <div className="space-y-4">
           {reports.length > 0 && (
@@ -1074,7 +1758,7 @@ export default function AdminView({ onInspectModelHistory }: AdminViewProps) {
                 onChange={(e) => setCarSearch(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') {
-                    flushAdminSearch({ carSearch, userSearch });
+                    flushAdminSearch({ carSearch, userSearch, queueSearch });
                   }
                 }}
                 placeholder="Buscar anúncio por modelo, código FIPE, cidade..."
@@ -1093,6 +1777,7 @@ export default function AdminView({ onInspectModelHistory }: AdminViewProps) {
             >
               <option value="all">Todos os status ({carsTotal.toLocaleString('pt-BR')})</option>
               <option value="active">Ativos</option>
+              <option value="stale">Sem verificação (≥ {STALE_VERIFICATION_DAYS}d)</option>
               <option value="inactive">Inativos</option>
               <option value="unavailable">Indisponíveis</option>
               <option value="sold">Vendidos</option>
@@ -1156,6 +1841,18 @@ export default function AdminView({ onInspectModelHistory }: AdminViewProps) {
                     </td>
                     <td className="px-3.5 py-2.5 text-right">
                       <div className="inline-flex items-center gap-1">
+                        {car.listingStatus === 'active' && !car.globallyHidden && (
+                          <button
+                            type="button"
+                            title="Enviar para fila de verificação"
+                            aria-label={`Enviar ${car.title} para fila de verificação`}
+                            disabled={busyAction}
+                            onClick={() => void handleEnqueueSingleCar(car)}
+                            className="h-7 w-7 inline-flex items-center justify-center rounded-[5px] border border-[#dfdfdf] dark:border-[#27272a] hover:border-[#3ecf8e]/50 cursor-pointer disabled:opacity-50"
+                          >
+                            <ListChecks className="w-3.5 h-3.5 text-[#3ecf8e]" aria-hidden="true" />
+                          </button>
+                        )}
                         <button
                           type="button"
                           title="Ver histórico de anúncios deste modelo"
@@ -1285,7 +1982,7 @@ export default function AdminView({ onInspectModelHistory }: AdminViewProps) {
               onChange={(e) => setUserSearch(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter') {
-                  flushAdminSearch({ carSearch, userSearch });
+                  flushAdminSearch({ carSearch, userSearch, queueSearch });
                 }
               }}
               placeholder="Filtrar usuários por nome ou e-mail..."

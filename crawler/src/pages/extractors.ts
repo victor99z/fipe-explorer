@@ -506,9 +506,13 @@ export async function detectAntiBotChallenge(page: Page): Promise<string | null>
 
     if (
       title.includes("attention required") ||
+      title.includes("just a moment") ||
       bodyText.includes("sorry, you have been blocked") ||
+      bodyText.includes("verifying you are human") ||
       bodyText.includes("enable_cookies") ||
-      document.querySelector("#cf-wrapper, #challenge-form")
+      document.querySelector(
+        "#cf-wrapper, #challenge-form, #turnstile-wrapper, iframe[src*='challenges.cloudflare.com']",
+      )
     ) {
       return "Cloudflare block or challenge";
     }

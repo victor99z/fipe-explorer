@@ -10,7 +10,10 @@
     "test": "bun test",
     "test:coverage": "bun test --coverage",
     "clean:olx": "bun run src/index.ts --clean-olx",
-    "seed": "bun run src/index.ts --seed-only"
+    "seed": "bun run src/index.ts --seed-only",
+    "verify:queue": "bun run src/verification-worker.ts --once",
+    "verify:worker": "bun run src/verification-worker.ts --daemon",
+    "verify:enqueue": "bun run src/verification-worker.ts --enqueue-only"
   },
   "devDependencies": {
     "@types/bun": "latest"

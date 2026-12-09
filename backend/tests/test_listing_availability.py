@@ -151,6 +151,36 @@ class TestListingAvailability(unittest.TestCase):
             ),
             ("active", "http_200_live"),
         )
+        self.assertEqual(
+            check_listing_url_availability(
+                olx_url,
+                session=_FakeHttpSession(
+                    _FakeHttpResponse(
+                        200,
+                        olx_url,
+                        "<html><head><title>OLX</title></head><body><h1>A página não foi encontrada...</h1><p>Não conseguimos localizar a página que você desejava. Tente fazer uma nova busca.</p>"
+                        + (" " * 120)
+                        + "</body></html>",
+                    )
+                ),
+            ),
+            ("inactive", "unavailable_marker"),
+        )
+        self.assertEqual(
+            check_listing_url_availability(
+                olx_url,
+                session=_FakeHttpSession(
+                    _FakeHttpResponse(
+                        200,
+                        olx_url,
+                        '<html><head><script src="https://cdn.azion.net/app.js"></script></head><body>'
+                        + ("Hyundai HB20 Vision 2022 " * 20)
+                        + "</body></html>",
+                    )
+                ),
+            ),
+            ("active", "http_200_live"),
+        )
 
     def test_report_rejects_id_ref_mismatch_and_deactivates_on_404_or_threshold(self):
         ref = "https://sc.olx.com.br/d/carros/civic-999888"

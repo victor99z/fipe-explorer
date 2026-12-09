@@ -15,6 +15,7 @@ import { inferLocationFromUrl } from "../../utils/location";
 import {
   checkListingUrlAvailability,
   checkListingUrlAvailabilityDetailed,
+  classifyListingPageContent,
 } from "../../services/listing-availability";
 
 describe("OLX carros scraper", () => {
@@ -386,5 +387,82 @@ describe("Webmotors carros scraper", () => {
       status: "inactive",
       reason: "redirected_away",
     });
+
+    const olxScreenshotUrl =
+      "https://sc.olx.com.br/norte-de-santa-catarina/autos-e-pecas/carros-vans-e-utilitarios/hyundai-hb20-vision-1-0-tb-flex-12v-aut-2022-1555919180";
+    const olxScreenshotHtml = `
+      <html>
+        <head><title>OLX - A página não foi encontrada</title></head>
+        <body>
+          <h1>A página não foi encontrada...</h1>
+          <p>Não conseguimos localizar a página que você desejava. Tente fazer uma nova busca ou explore mais abaixo.</p>
+          <h2>Similares a este anúncio</h2>
+        </body>
+      </html>
+    `;
+
+    const olxScreenshotHttp = await checkListingUrlAvailabilityDetailed(
+      olxScreenshotUrl,
+      async () => ({
+        status: 200,
+        url: olxScreenshotUrl,
+        text: async () => olxScreenshotHtml,
+      }),
+    );
+    expect(olxScreenshotHttp).toEqual({
+      status: "inactive",
+      reason: "unavailable_marker",
+    });
+
+    const olxScreenshotPup = classifyListingPageContent({
+      url: olxScreenshotUrl,
+      finalUrl: olxScreenshotUrl,
+      httpStatus: 200,
+      title: "OLX",
+      headings: "A página não foi encontrada... | Similares a este anúncio",
+      bodyText:
+        "A página não foi encontrada... Não conseguimos localizar a página que você desejava. Tente fazer uma nova busca ou explore mais abaixo.",
+      html: olxScreenshotHtml,
+      checkedVia: "puppeteer",
+    });
+    expect(olxScreenshotPup.status).toBe("inactive");
+    expect(olxScreenshotPup.reason).toBe("puppeteer_unavailable_marker");
+
+    const next404 = classifyListingPageContent({
+      url: olxScreenshotUrl,
+      finalUrl: olxScreenshotUrl,
+      httpStatus: 200,
+      title: "OLX",
+      bodyText: "Conteudo renderizado suficiente ".repeat(8),
+      nextData: { page: "/404", props: { pageProps: { statusCode: 404 } } },
+      checkedVia: "puppeteer",
+    });
+    expect(next404.status).toBe("inactive");
+    expect(next404.reason).toBe("puppeteer_next_404");
+
+    const turnstileChallenge = classifyListingPageContent({
+      url: olxScreenshotUrl,
+      finalUrl: olxScreenshotUrl,
+      httpStatus: 200,
+      title: "Just a moment...",
+      bodyText: "Verifying you are human. This may take a few seconds.",
+      checkedVia: "puppeteer",
+    });
+    expect(turnstileChallenge.status).toBe("unknown");
+
+    const benignAzionLive = classifyListingPageContent({
+      url: olxScreenshotUrl,
+      finalUrl: olxScreenshotUrl,
+      httpStatus: 200,
+      title: "Hyundai HB20 Vision 1.0 TB Flex 12V Aut 2022",
+      bodyText:
+        "Hyundai HB20 Vision 1.0 Turbo Automático 2022 em ótimo estado, Joinville SC. ".repeat(
+          4,
+        ),
+      html: `<html><head><script src="https://cdn.azion.net/sdk.js"></script></head><body>${"Hyundai HB20 ".repeat(30)}</body></html>`,
+      checkedVia: "puppeteer",
+    });
+    expect(benignAzionLive.status).toBe("active");
+    expect(benignAzionLive.reason).toBe("puppeteer_live");
   });
 });

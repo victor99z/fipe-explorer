@@ -5,6 +5,10 @@ import type {
   CarroHistoryEventType,
   CarroRow,
   ListingRow,
+  VerificationQueueCounts,
+  VerificationQueueEnqueueInput,
+  VerificationQueuePatch,
+  VerificationQueueRow,
 } from "../clients/db-adapter";
 import { Logger } from "../config/logger";
 import type { CarroData } from "../models/carro";
@@ -21,6 +25,12 @@ export type {
   CarroRow,
   ListingRow,
   CrawlerRunRow,
+  VerificationQueueCounts,
+  VerificationQueueEnqueueInput,
+  VerificationQueuePatch,
+  VerificationQueueRow,
+  VerificationQueueSource,
+  VerificationQueueStatus,
 } from "../clients/db-adapter";
 export type { CarroData } from "../models/carro";
 
@@ -637,6 +647,44 @@ export class CarrosRepository {
 
   static async countReportsForCarro(carroId: string): Promise<number> {
     return getAdapter().countAvailabilityReportsForCarro(carroId);
+  }
+
+  static async enqueueVerificationItem(
+    input: VerificationQueueEnqueueInput,
+    options?: { forceResetNeedsReview?: boolean },
+  ): Promise<{ action: "created" | "requeued" | "skipped"; id: string }> {
+    return getAdapter().enqueueVerificationItem(input, options);
+  }
+
+  static async reclaimStaleVerificationLocks(
+    lockedBefore: Date,
+    now = new Date(),
+  ): Promise<number> {
+    return getAdapter().reclaimStaleVerificationLocks(lockedBefore, now);
+  }
+
+  static async claimPendingVerificationItems(
+    limit: number,
+    now = new Date(),
+  ): Promise<VerificationQueueRow[]> {
+    return getAdapter().claimPendingVerificationItems(limit, now);
+  }
+
+  static async updateVerificationQueueItem(
+    id: string,
+    patch: VerificationQueuePatch,
+  ): Promise<void> {
+    return getAdapter().updateVerificationQueueItem(id, patch);
+  }
+
+  static async getVerificationQueueItemByRef(
+    carRef: string,
+  ): Promise<VerificationQueueRow | null> {
+    return getAdapter().getVerificationQueueItemByRef(carRef);
+  }
+
+  static async getVerificationQueueCounts(): Promise<VerificationQueueCounts> {
+    return getAdapter().getVerificationQueueCounts();
   }
 
   static async getActiveStaleSince(

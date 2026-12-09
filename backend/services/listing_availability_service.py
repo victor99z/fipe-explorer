@@ -21,23 +21,39 @@ DEFAULT_USER_AGENT = (
 )
 
 UNAVAILABLE_HTML_PATTERNS = (
+    re.compile(r"a\s+p[aá]gina\s+n[aã]o\s+foi\s+encontrada", re.IGNORECASE),
+    re.compile(r"p[aá]gina\s+n[aã]o\s+foi\s+encontrada", re.IGNORECASE),
+    re.compile(r"n[aã]o\s+conseguimos\s+localizar\s+a\s+p[aá]gina", re.IGNORECASE),
+    re.compile(r"n[aã]o\s+encontramos\s+o\s+an[uú]ncio", re.IGNORECASE),
     re.compile(r"an[uú]ncio\s+n[aã]o\s+encontrado", re.IGNORECASE),
     re.compile(r"o\s+an[uú]ncio\s+que\s+voc[eê]\s+procura\s+n[aã]o\s+existe", re.IGNORECASE),
+    re.compile(
+        r"o\s+an[uú]ncio\s+que\s+voc[eê]\s+procura\s+n[aã]o\s+est[aá]\s+mais\s+dispon[ií]vel",
+        re.IGNORECASE,
+    ),
     re.compile(r"que\s+pena[!,.]?\s*esse\s+an[uú]ncio\s+n[aã]o\s+existe", re.IGNORECASE),
+    re.compile(
+        r"este\s+an[uú]ncio\s+n[aã]o\s+est[aá]\s+mais\s+dispon[ií]vel",
+        re.IGNORECASE,
+    ),
     re.compile(
         r"este\s+an[uú]ncio\s+(?:foi\s+)?(?:removido|vendido|desativado|expirado|encerrado|finalizado)",
         re.IGNORECASE,
     ),
-    re.compile(r"an[uú]ncio\s+(?:encerrado|expirado|indispon[ií]vel|finalizado)", re.IGNORECASE),
+    re.compile(
+        r"an[uú]ncio\s+(?:encerrado|expirado|indispon[ií]vel|finalizado|pausado|inativo|removido|desativado)",
+        re.IGNORECASE,
+    ),
     re.compile(
         r"ops[!,.]?\s*(?:este\s+an[uú]ncio\s+)?n[aã]o\s+est[aá]\s+mais\s+dispon[ií]vel",
         re.IGNORECASE,
     ),
     re.compile(r"ops[!,.]?\s*n[aã]o\s+encontramos", re.IGNORECASE),
+    re.compile(r"ve[ií]culo\s+n[aã]o\s+encontrado", re.IGNORECASE),
     re.compile(r"este\s+ve[ií]culo\s+(?:j[aá]\s+foi\s+)?vendido", re.IGNORECASE),
     re.compile(r"ve[ií]culo\s+(?:j[aá]\s+foi\s+)?vendido", re.IGNORECASE),
     re.compile(
-        r"<title>[^<]*(?:404|p[aá]gina\s+n[aã]o\s+encontrada|an[uú]ncio\s+n[aã]o\s+encontrado)[^<]*</title>",
+        r"<title>[^<]*(?:404|p[aá]gina\s+n[aã]o\s+(?:foi\s+)?encontrada|an[uú]ncio\s+n[aã]o\s+encontrado)[^<]*</title>",
         re.IGNORECASE,
     ),
     re.compile(
@@ -52,13 +68,20 @@ UNAVAILABLE_HTML_PATTERNS = (
 CHALLENGE_HTML_PATTERNS = (
     re.compile(r"cf-browser-verification", re.IGNORECASE),
     re.compile(r"cf-challenge", re.IGNORECASE),
+    re.compile(r"challenges\.cloudflare\.com", re.IGNORECASE),
     re.compile(r"just a moment", re.IGNORECASE),
+    re.compile(r"verifying\s+you\s+are\s+human", re.IGNORECASE),
+    re.compile(r"sorry,\s*you\s+have\s+been\s+blocked", re.IGNORECASE),
+    re.compile(r"access\s+to\s+this\s+page\s+has\s+been\s+denied", re.IGNORECASE),
     re.compile(r"enable cookies", re.IGNORECASE),
     re.compile(r"attention required!\s*\|\s*cloudflare", re.IGNORECASE),
     re.compile(r"g-recaptcha", re.IGNORECASE),
     re.compile(r"hcaptcha", re.IGNORECASE),
     re.compile(r"px-captcha", re.IGNORECASE),
-    re.compile(r"azion", re.IGNORECASE),
+    re.compile(
+        r"azion\s+waf|request\s+blocked\s+by\s+azion|azion.*challenge",
+        re.IGNORECASE,
+    ),
 )
 
 

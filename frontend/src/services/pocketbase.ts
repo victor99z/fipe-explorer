@@ -13,7 +13,10 @@ export const PB_CAR_COLLECTIONS = {
   ALERT_NOTIFICATIONS: 'car_alert_notifications',
   BLOCKED_REFS: 'car_blocked_refs',
   AVAILABILITY_REPORTS: 'car_availability_reports',
+  VERIFICATION_QUEUE: 'car_verification_queue',
 } as const;
+
+export const STALE_VERIFICATION_DAYS = 3;
 
 export const DEFAULT_POCKETBASE_URL =
   import.meta.env.VITE_POCKETBASE_URL?.trim().replace(/\/+$/, '') ||

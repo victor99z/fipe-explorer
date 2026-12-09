@@ -120,6 +120,8 @@ services:
       - STALE_PUPPETEER_LIMIT=${STALE_PUPPETEER_LIMIT:-25}
       - UNAVAILABLE_REPORT_THRESHOLD=${UNAVAILABLE_REPORT_THRESHOLD:-2}
       - REPORT_POLL_INTERVAL_MINUTES=${REPORT_POLL_INTERVAL_MINUTES:-15}
+      - VERIFICATION_QUEUE_STALE_DAYS=${VERIFICATION_QUEUE_STALE_DAYS:-3}
+      - STALE_HARD_TTL_ENABLED=${STALE_HARD_TTL_ENABLED:-false}
       - FIPEX_BACKEND_URL=${FIPEX_BACKEND_URL:-http://backend:8000}
     volumes:
       - ./crawler/logs:/app/logs
@@ -129,6 +131,37 @@ services:
       pocketbase:
         condition: service_healthy
       backend:
+        condition: service_healthy
+
+  # ----------------------------------------------------------------------------
+  # Car Verifier Worker (Background Stale & Manual Verification Queue)
+  # ----------------------------------------------------------------------------
+  verifier:
+    build:
+      context: ./crawler
+      dockerfile: Dockerfile
+    profiles: ["crawler", "verifier"]
+    command: ["bun", "run", "src/verification-worker.ts", "--daemon"]
+    environment:
+      - DB_TYPE=${DB_TYPE:-pocketbase}
+      - POCKETBASE_URL=${CRAWLER_POCKETBASE_URL:-http://pocketbase:8090}
+      - POCKETBASE_EMAIL=${POCKETBASE_EMAIL:-}
+      - POCKETBASE_PASSWORD=${POCKETBASE_PASSWORD:-}
+      - POCKETBASE_TOKEN=${POCKETBASE_TOKEN:-}
+      - VERIFICATION_QUEUE_STALE_DAYS=${VERIFICATION_QUEUE_STALE_DAYS:-3}
+      - VERIFICATION_POLL_INTERVAL_SECONDS=${VERIFICATION_POLL_INTERVAL_SECONDS:-180}
+      - VERIFICATION_SCAN_INTERVAL_MINUTES=${VERIFICATION_SCAN_INTERVAL_MINUTES:-30}
+      - VERIFICATION_BATCH_SIZE=${VERIFICATION_BATCH_SIZE:-15}
+      - VERIFICATION_QUEUE_MAX_ATTEMPTS=${VERIFICATION_QUEUE_MAX_ATTEMPTS:-3}
+      - VERIFICATION_RETRY_BASE_MINUTES=${VERIFICATION_RETRY_BASE_MINUTES:-15}
+      - VERIFICATION_NAV_DELAY_MS=${VERIFICATION_NAV_DELAY_MS:-1500}
+      - VERIFICATION_LOCK_TIMEOUT_MINUTES=${VERIFICATION_LOCK_TIMEOUT_MINUTES:-15}
+    volumes:
+      - ./crawler/logs:/app/logs
+    networks:
+      - fipex-dev-net
+    depends_on:
+      pocketbase:
         condition: service_healthy
 
 volumes:

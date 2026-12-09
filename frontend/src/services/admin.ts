@@ -1,13 +1,15 @@
 import PocketBase from 'pocketbase';
 import {
   buildTokenizedSearchClauses,
+  isRequestAbortError,
   mapCarRecord,
   PB_CAR_COLLECTIONS,
   removeBlockedRefInPb,
+  STALE_VERIFICATION_DAYS,
   upsertBlockedRefInPb,
   type CarListingItem,
 } from './pocketbase';
-import { inferPortalName } from '../lib/formatters';
+import { getDaysSinceIso, inferPortalName } from '../lib/formatters';
 
 export interface AdminDashboardStats {
   totalCarros: number;
@@ -26,6 +28,56 @@ export interface AdminDashboardStats {
   recentErrorsCount: number;
   pendingReportsCount: number;
   blockedRefsCount: number;
+  staleAdsCount: number;
+  verificationPendingCount: number;
+  verificationNeedsReviewCount: number;
+}
+
+export type VerificationQueueStatus =
+  | 'pending'
+  | 'processing'
+  | 'verified_active'
+  | 'deactivated'
+  | 'needs_review';
+
+export type VerificationQueueSource =
+  | 'stale_auto'
+  | 'admin_manual'
+  | 'user_report';
+
+export interface AdminVerificationQueueItem {
+  id: string;
+  carroId: string;
+  carRef: string;
+  carTitle: string;
+  portal: string;
+  city: string;
+  price: number;
+  staleDays: number;
+  status: VerificationQueueStatus;
+  source: VerificationQueueSource;
+  priority: number;
+  attempts: number;
+  maxAttempts: number;
+  lastResult: string;
+  lastReason: string;
+  lastError: string;
+  enqueuedAt: string;
+  nextAttemptAt: string;
+  lockedAt: string;
+  lastAttemptAt: string;
+  completedAt: string;
+  created: string;
+  updated: string;
+}
+
+export interface AdminVerificationQueueSummary {
+  pending: number;
+  processing: number;
+  needsReview: number;
+  deactivated: number;
+  verifiedActive: number;
+  staleEligibleCount: number;
 }
 
 export interface AdminAvailabilityReportItem {
@@ -108,6 +160,21 @@ function toNum(val: unknown): number {
   return typeof val === 'number' && Number.isFinite(val) ? val : 0;
 }
 
+export function toPbDateFilter(date: Date): string {
+  return date.toISOString().replace('T', ' ');
+}
+
+export function buildStaleCarFilter(
+  pb: PocketBase,
+  staleDays = STALE_VERIFICATION_DAYS,
+): string {
+  const cutoff = toPbDateFilter(new Date(Date.now() - staleDays * 86_400_000));
+  return pb.filter(
+    'is_hidden != true && (listing_status = "" || listing_status = "active") && ((last_verified_at != "" && last_verified_at < {:cutoff}) || (last_verified_at = "" && (last_seen_at = "" || last_seen_at < {:cutoff})))',
+    { cutoff },
+  );
+}
+
 async function safeCount(
   pb: PocketBase,
   collection: string,
@@ -143,6 +210,9 @@ export async function fetchAdminDashboardStats(
     recentErrorsCount,
     pendingReportsCount,
     blockedRefsCount,
+    staleAdsCount,
+    verificationPendingCount,
+    verificationNeedsReviewCount,
   ] = await Promise.all([
     safeCount(pb, PB_CAR_COLLECTIONS.CARROS),
     safeCount(pb, PB_CAR_COLLECTIONS.CARROS, '(listing_status != "" && listing_status != "active") || is_hidden = true'),
@@ -159,6 +229,9 @@ export async function fetchAdminDashboardStats(
     safeCount(pb, PB_CAR_COLLECTIONS.CRAWLER_LOGS, 'level = "error"'),
     safeCount(pb, PB_CAR_COLLECTIONS.AVAILABILITY_REPORTS, 'status = "pending" || status = ""'),
     safeCount(pb, PB_CAR_COLLECTIONS.BLOCKED_REFS),
+    safeCount(pb, PB_CAR_COLLECTIONS.CARROS, buildStaleCarFilter(pb, STALE_VERIFICATION_DAYS)),
+    safeCount(pb, PB_CAR_COLLECTIONS.VERIFICATION_QUEUE, 'status = "pending" || status = "processing"'),
+    safeCount(pb, PB_CAR_COLLECTIONS.VERIFICATION_QUEUE, 'status = "needs_review"'),
   ]);
 
   return {
@@ -178,6 +251,9 @@ export async function fetchAdminDashboardStats(
     recentErrorsCount,
     pendingReportsCount,
     blockedRefsCount,
+    staleAdsCount,
+    verificationPendingCount,
+    verificationNeedsReviewCount,
   };
 }
 
@@ -319,6 +395,8 @@ export async function fetchAdminCarros(
   if (params.status && params.status !== 'all') {
     if (params.status === 'active') {
       clauses.push('(listing_status = "" || listing_status = "active") && is_hidden != true');
+    } else if (params.status === 'stale') {
+      clauses.push(buildStaleCarFilter(pb, STALE_VERIFICATION_DAYS));
     } else if (params.status === 'hidden') {
       clauses.push('(is_hidden = true || listing_status = "hidden")');
     } else {
@@ -501,6 +579,387 @@ export async function resolveAdminAvailabilityReport(
       verification_result: 'admin_dismissed',
       verified_at: nowIso,
     });
+}
+
+function mapVerificationQueueItem(r: Record<string, unknown>): AdminVerificationQueueItem {
+  const statusRaw = toStr(r.status);
+  const status: VerificationQueueStatus =
+    statusRaw === 'processing' ||
+    statusRaw === 'verified_active' ||
+    statusRaw === 'deactivated' ||
+    statusRaw === 'needs_review'
+      ? statusRaw
+      : 'pending';
+  const sourceRaw = toStr(r.source);
+  const source: VerificationQueueSource =
+    sourceRaw === 'admin_manual' || sourceRaw === 'user_report'
+      ? sourceRaw
+      : 'stale_auto';
+
+  return {
+    id: String(r.id),
+    carroId: toStr(r.carro_id),
+    carRef: toStr(r.car_ref),
+    carTitle: toStr(r.car_title) || 'Anúncio sem título',
+    portal: toStr(r.portal) || inferPortalName(toStr(r.car_ref)),
+    city: toStr(r.city),
+    price: toNum(r.price),
+    staleDays: toNum(r.stale_days),
+    status,
+    source,
+    priority: toNum(r.priority),
+    attempts: toNum(r.attempts),
+    maxAttempts: toNum(r.max_attempts) || 3,
+    lastResult: toStr(r.last_result),
+    lastReason: toStr(r.last_reason),
+    lastError: toStr(r.last_error),
+    enqueuedAt: toStr(r.enqueued_at),
+    nextAttemptAt: toStr(r.next_attempt_at),
+    lockedAt: toStr(r.locked_at),
+    lastAttemptAt: toStr(r.last_attempt_at),
+    completedAt: toStr(r.completed_at),
+    created: toStr(r.created),
+    updated: toStr(r.updated),
+  };
+}
+
+export async function fetchAdminVerificationQueue(
+  pb: PocketBase,
+  params: { page: number; perPage?: number; status?: string; search?: string },
+  signal?: AbortSignal,
+): Promise<{
+  items: AdminVerificationQueueItem[];
+  totalItems: number;
+  totalPages: number;
+}> {
+  const clauses: string[] = [];
+  if (params.status && params.status !== 'all') {
+    if (params.status === 'queued') {
+      clauses.push('(status = "pending" || status = "processing")');
+    } else {
+      clauses.push(pb.filter('status = {:st}', { st: params.status }));
+    }
+  }
+  const tokens = (params.search ?? '')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 4);
+  for (const token of tokens) {
+    clauses.push(
+      pb.filter(
+        '(car_title ~ {:t} || car_ref ~ {:t} || city ~ {:t} || portal ~ {:t})',
+        { t: token },
+      ),
+    );
+  }
+
+  try {
+    const res = await pb
+      .collection(PB_CAR_COLLECTIONS.VERIFICATION_QUEUE)
+      .getList<Record<string, unknown>>(params.page, params.perPage ?? 20, {
+        ...(clauses.length > 0 ? { filter: clauses.join(' && ') } : {}),
+        sort: '-priority,-updated',
+        ...(signal ? { signal } : {}),
+      });
+    return {
+      items: res.items.map(mapVerificationQueueItem),
+      totalItems: res.totalItems,
+      totalPages: Math.max(1, res.totalPages),
+    };
+  } catch (err) {
+    if (signal?.aborted || isRequestAbortError(err)) throw err;
+    return { items: [], totalItems: 0, totalPages: 1 };
+  }
+}
+
+export async function fetchAdminVerificationQueueSummary(
+  pb: PocketBase,
+): Promise<AdminVerificationQueueSummary> {
+  const [
+    pending,
+    processing,
+    needsReview,
+    deactivated,
+    verifiedActive,
+    staleEligibleCount,
+  ] = await Promise.all([
+    safeCount(pb, PB_CAR_COLLECTIONS.VERIFICATION_QUEUE, 'status = "pending"'),
+    safeCount(pb, PB_CAR_COLLECTIONS.VERIFICATION_QUEUE, 'status = "processing"'),
+    safeCount(pb, PB_CAR_COLLECTIONS.VERIFICATION_QUEUE, 'status = "needs_review"'),
+    safeCount(pb, PB_CAR_COLLECTIONS.VERIFICATION_QUEUE, 'status = "deactivated"'),
+    safeCount(pb, PB_CAR_COLLECTIONS.VERIFICATION_QUEUE, 'status = "verified_active"'),
+    safeCount(pb, PB_CAR_COLLECTIONS.CARROS, buildStaleCarFilter(pb, STALE_VERIFICATION_DAYS)),
+  ]);
+
+  return {
+    pending,
+    processing,
+    needsReview,
+    deactivated,
+    verifiedActive,
+    staleEligibleCount,
+  };
+}
+
+export async function enqueueCarForVerification(
+  pb: PocketBase,
+  car: CarListingItem,
+  source: VerificationQueueSource = 'admin_manual',
+): Promise<'created' | 'requeued'> {
+  const cleanRef = car.ref.trim();
+  const nowIso = new Date().toISOString();
+  const staleDays =
+    getDaysSinceIso(car.lastVerifiedAt || car.lastSeenAt || car.updated || car.created) ?? 0;
+
+  let existingId: string | null = null;
+  try {
+    const existing = await pb
+      .collection(PB_CAR_COLLECTIONS.VERIFICATION_QUEUE)
+      .getFirstListItem<{ id: string }>(
+        pb.filter('car_ref = {:ref}', { ref: cleanRef }),
+        { fields: 'id' },
+      );
+    existingId = existing.id;
+  } catch {
+    existingId = null;
+  }
+
+  const payload = {
+    carro_id: car.id,
+    car_ref: cleanRef,
+    car_title: car.title,
+    portal: car.portalName || inferPortalName(cleanRef),
+    city: car.city || '',
+    price: car.price || 0,
+    stale_days: staleDays,
+    status: 'pending',
+    source,
+    priority: 10,
+    attempts: 0,
+    max_attempts: 3,
+    last_result: '',
+    last_reason: '',
+    last_error: '',
+    enqueued_at: nowIso,
+    next_attempt_at: nowIso,
+    locked_at: '',
+    completed_at: '',
+  };
+
+  if (existingId) {
+    await pb
+      .collection(PB_CAR_COLLECTIONS.VERIFICATION_QUEUE)
+      .update(existingId, payload);
+    return 'requeued';
+  }
+
+  await pb.collection(PB_CAR_COLLECTIONS.VERIFICATION_QUEUE).create(payload);
+  return 'created';
+}
+
+export async function enqueueAllStaleCarsForVerification(
+  pb: PocketBase,
+  staleDays = STALE_VERIFICATION_DAYS,
+  maxBatch = 200,
+): Promise<{ scanned: number; enqueued: number; skipped: number }> {
+  const staleRes = await pb
+    .collection(PB_CAR_COLLECTIONS.CARROS)
+    .getList<Record<string, unknown>>(1, maxBatch, {
+      filter: buildStaleCarFilter(pb, staleDays),
+      sort: 'last_verified_at,last_seen_at,updated',
+    });
+
+  const existingRows = await pb
+    .collection(PB_CAR_COLLECTIONS.VERIFICATION_QUEUE)
+    .getFullList<{ id: string; car_ref?: string; status?: string }>({
+      fields: 'id,car_ref,status',
+    })
+    .catch(() => []);
+
+  const byRef = new Map<string, { id: string; status: string }>();
+  for (const row of existingRows) {
+    const ref = toStr(row.car_ref);
+    if (ref) {
+      byRef.set(ref, { id: String(row.id), status: toStr(row.status) });
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  let enqueued = 0;
+  let skipped = 0;
+
+  for (const raw of staleRes.items) {
+    const car = mapCarRecord(pb, raw, {});
+    const cleanRef = car.ref.trim();
+    if (!cleanRef) {
+      skipped++;
+      continue;
+    }
+    const existing = byRef.get(cleanRef);
+    if (
+      existing &&
+      (existing.status === 'pending' ||
+        existing.status === 'processing' ||
+        existing.status === 'needs_review')
+    ) {
+      skipped++;
+      continue;
+    }
+
+    const days =
+      getDaysSinceIso(car.lastVerifiedAt || car.lastSeenAt || car.updated || car.created) ??
+      staleDays;
+
+    const payload = {
+      carro_id: car.id,
+      car_ref: cleanRef,
+      car_title: car.title,
+      portal: car.portalName || inferPortalName(cleanRef),
+      city: car.city || '',
+      price: car.price || 0,
+      stale_days: days,
+      status: 'pending',
+      source: 'admin_manual',
+      priority: 5,
+      attempts: 0,
+      max_attempts: 3,
+      last_result: '',
+      last_reason: '',
+      last_error: '',
+      enqueued_at: nowIso,
+      next_attempt_at: nowIso,
+      locked_at: '',
+      completed_at: '',
+    };
+
+    if (existing) {
+      await pb
+        .collection(PB_CAR_COLLECTIONS.VERIFICATION_QUEUE)
+        .update(existing.id, payload);
+    } else {
+      await pb.collection(PB_CAR_COLLECTIONS.VERIFICATION_QUEUE).create(payload);
+    }
+    enqueued++;
+  }
+
+  return {
+    scanned: staleRes.items.length,
+    enqueued,
+    skipped,
+  };
+}
+
+export async function requeueVerificationItem(
+  pb: PocketBase,
+  id: string,
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+  await pb.collection(PB_CAR_COLLECTIONS.VERIFICATION_QUEUE).update(id, {
+    status: 'pending',
+    priority: 10,
+    attempts: 0,
+    next_attempt_at: nowIso,
+    locked_at: '',
+    completed_at: '',
+    last_error: '',
+  });
+}
+
+export async function requeueAllNeedsReview(pb: PocketBase): Promise<number> {
+  const res = await pb
+    .collection(PB_CAR_COLLECTIONS.VERIFICATION_QUEUE)
+    .getList<{ id: string }>(1, 200, {
+      filter: 'status = "needs_review"',
+      fields: 'id',
+    });
+
+  const nowIso = new Date().toISOString();
+  let count = 0;
+  for (const item of res.items) {
+    await pb.collection(PB_CAR_COLLECTIONS.VERIFICATION_QUEUE).update(item.id, {
+      status: 'pending',
+      priority: 10,
+      attempts: 0,
+      next_attempt_at: nowIso,
+      locked_at: '',
+      completed_at: '',
+      last_error: '',
+    });
+    count++;
+  }
+  return count;
+}
+
+export async function resolveVerificationQueueItem(
+  pb: PocketBase,
+  item: AdminVerificationQueueItem,
+  action: 'confirm_unavailable' | 'confirm_active',
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+
+  if (action === 'confirm_unavailable') {
+    if (item.carroId) {
+      await pb
+        .collection(PB_CAR_COLLECTIONS.CARROS)
+        .update(item.carroId, {
+          listing_status: 'unavailable',
+          unavailable_reason: 'admin_manual_verification',
+          unavailable_at: nowIso,
+          last_verified_at: nowIso,
+        })
+        .catch(() => undefined);
+    }
+    if (item.carRef) {
+      await upsertBlockedRefInPb(
+        pb,
+        item.carRef,
+        'admin_manual_verification',
+        item.carroId,
+        'admin',
+      );
+    }
+    await pb.collection(PB_CAR_COLLECTIONS.VERIFICATION_QUEUE).update(item.id, {
+      status: 'deactivated',
+      last_result: 'admin_confirmed_unavailable',
+      last_reason: 'admin_manual_verification',
+      last_error: '',
+      completed_at: nowIso,
+      locked_at: '',
+      next_attempt_at: '',
+    });
+    return;
+  }
+
+  if (item.carroId) {
+    await pb
+      .collection(PB_CAR_COLLECTIONS.CARROS)
+      .update(item.carroId, {
+        last_verified_at: nowIso,
+        listing_status: 'active',
+        is_hidden: false,
+      })
+      .catch(() => undefined);
+  }
+  if (item.carRef) {
+    await removeBlockedRefInPb(pb, item.carRef);
+  }
+  await pb.collection(PB_CAR_COLLECTIONS.VERIFICATION_QUEUE).update(item.id, {
+    status: 'verified_active',
+    last_result: 'admin_confirmed_active',
+    last_reason: 'admin_manual_verification',
+    last_error: '',
+    completed_at: nowIso,
+    locked_at: '',
+    next_attempt_at: '',
+  });
+}
+
+export async function deleteVerificationQueueItem(
+  pb: PocketBase,
+  id: string,
+): Promise<void> {
+  await pb.collection(PB_CAR_COLLECTIONS.VERIFICATION_QUEUE).delete(id);
 }
 
 export async function fetchAdminUsers(

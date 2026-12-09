@@ -296,6 +296,84 @@ export interface AvailabilityReportRow {
   created: Date;
 }
 
+export type VerificationQueueStatus =
+  | "pending"
+  | "processing"
+  | "verified_active"
+  | "deactivated"
+  | "needs_review";
+
+export type VerificationQueueSource =
+  | "stale_auto"
+  | "admin_manual"
+  | "user_report";
+
+export interface VerificationQueueRow {
+  id: string;
+  carroId: string;
+  carRef: string;
+  carTitle: string;
+  portal: string;
+  city: string;
+  price: number;
+  staleDays: number;
+  status: VerificationQueueStatus;
+  source: VerificationQueueSource;
+  priority: number;
+  attempts: number;
+  maxAttempts: number;
+  lastResult: string;
+  lastReason: string;
+  lastError: string;
+  enqueuedAt: Date | null;
+  nextAttemptAt: Date | null;
+  lockedAt: Date | null;
+  lastAttemptAt: Date | null;
+  completedAt: Date | null;
+  created: Date | null;
+  updated: Date | null;
+}
+
+export interface VerificationQueueEnqueueInput {
+  carroId: string;
+  carRef: string;
+  carTitle: string;
+  portal: string;
+  city: string;
+  price: number;
+  staleDays: number;
+  source: VerificationQueueSource;
+  priority: number;
+  maxAttempts: number;
+  now: Date;
+}
+
+export interface VerificationQueuePatch {
+  status?: VerificationQueueStatus;
+  source?: VerificationQueueSource;
+  priority?: number;
+  attempts?: number;
+  maxAttempts?: number;
+  staleDays?: number;
+  carTitle?: string;
+  price?: number;
+  lastResult?: string;
+  lastReason?: string;
+  lastError?: string;
+  nextAttemptAt?: Date | null;
+  lockedAt?: Date | null;
+  lastAttemptAt?: Date | null;
+  completedAt?: Date | null;
+}
+
+export interface VerificationQueueCounts {
+  pending: number;
+  processing: number;
+  verifiedActive: number;
+  deactivated: number;
+  needsReview: number;
+}
+
 export type CarroHistoryEventType =
   | "first_seen"
   | "price_change"
@@ -523,6 +601,18 @@ export interface DbAdapter {
     verifiedAt: Date,
   ): Promise<number>;
   countAvailabilityReportsForCarro(carroId: string): Promise<number>;
+
+  // car_verification_queue
+  enqueueVerificationItem(
+    input: VerificationQueueEnqueueInput,
+    options?: { forceResetNeedsReview?: boolean },
+  ): Promise<{ action: "created" | "requeued" | "skipped"; id: string }>;
+  reclaimStaleVerificationLocks(lockedBefore: Date, now: Date): Promise<number>;
+  claimPendingVerificationItems(limit: number, now: Date): Promise<VerificationQueueRow[]>;
+  updateVerificationQueueItem(id: string, patch: VerificationQueuePatch): Promise<void>;
+  getVerificationQueueItemByRef(carRef: string): Promise<VerificationQueueRow | null>;
+  getVerificationQueueCounts(): Promise<VerificationQueueCounts>;
+
   deleteCarro(id: string): Promise<void>;
   deleteAllCarros(): Promise<number>;
   deleteInvalidOlxCarros(): Promise<number>;

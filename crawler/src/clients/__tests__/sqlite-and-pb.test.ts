@@ -5,6 +5,10 @@ import { PocketBaseAdapter, PB_CAR_COLLECTIONS } from "../pocketbase-adapter";
 import { CarrosRepository } from "../../repository/carros-repository";
 import { CrawlerRunsRepository } from "../../repository/crawler-runs-repository";
 import { doesCarMatchAlert } from "../../services/alert-matcher";
+import {
+  enqueueStaleCarrosForVerification,
+  processVerificationQueueBatch,
+} from "../../services/verification-queue";
 import type { CarAlertRow } from "../db-adapter";
 
 describe("SqliteAdapter & Repositories integration", () => {
@@ -336,6 +340,245 @@ describe("SqliteAdapter & Repositories integration", () => {
     });
     expect(retryCrawl.skipped).toBe(true);
   });
+
+  test("verification queue enqueues >=3d stale active cars, deactivates inactive, retries unknown to needs_review without touching last_verified_at, and handles crawler refresh", async () => {
+    const now = new Date("2026-12-08T12:00:00.000Z");
+    const fourDaysAgo = new Date(now.getTime() - 4 * 86_400_000).toISOString();
+    const oneDayAgo = new Date(now.getTime() - 1 * 86_400_000).toISOString();
+
+    const deadCar = await CarrosRepository.create({
+      ref: "https://sc.olx.com.br/norte-de-santa-catarina/autos-e-pecas/carros-vans-e-utilitarios/hb20-dead-1555919180",
+      text_description: "Hyundai HB20 Vision 2022",
+      id_listing: "listing-olx-carros",
+      features: { price: 69900, year: 2022, mileage_km: 32000, city: "Joinville" },
+    });
+    const liveCar = await CarrosRepository.create({
+      ref: "https://sc.olx.com.br/norte-de-santa-catarina/autos-e-pecas/carros-vans-e-utilitarios/onix-live-998877",
+      text_description: "Chevrolet Onix LT 2022",
+      id_listing: "listing-olx-carros",
+      features: { price: 72000, year: 2022, mileage_km: 28000, city: "Joinville" },
+    });
+    const blockedCar = await CarrosRepository.create({
+      ref: "https://sc.olx.com.br/norte-de-santa-catarina/autos-e-pecas/carros-vans-e-utilitarios/polo-blocked-112233",
+      text_description: "VW Polo TSI 2023",
+      id_listing: "listing-olx-carros",
+      features: { price: 89000, year: 2023, mileage_km: 19000, city: "Joinville" },
+    });
+    const freshCar = await CarrosRepository.create({
+      ref: "https://sc.olx.com.br/norte-de-santa-catarina/autos-e-pecas/carros-vans-e-utilitarios/argo-fresh-445566",
+      text_description: "Fiat Argo 2023",
+      id_listing: "listing-olx-carros",
+      features: { price: 66000, year: 2023, mileage_km: 15000, city: "Joinville" },
+    });
+    const hiddenCar = await CarrosRepository.create({
+      ref: "https://sc.olx.com.br/norte-de-santa-catarina/autos-e-pecas/carros-vans-e-utilitarios/kwid-hidden-778899",
+      text_description: "Renault Kwid 2021",
+      id_listing: "listing-olx-carros",
+      features: { price: 45000, year: 2021, mileage_km: 50000, city: "Joinville" },
+    });
+    await CarrosRepository.update(hiddenCar.id, { is_hidden: true });
+
+    const db = adapter.getDatabase();
+    for (const id of [deadCar.id, liveCar.id, blockedCar.id, hiddenCar.id]) {
+      db.prepare("UPDATE carros_temp SET last_seen_at = ?, last_verified_at = ? WHERE id = ?").run(
+        fourDaysAgo,
+        fourDaysAgo,
+        id,
+      );
+    }
+    db.prepare("UPDATE carros_temp SET last_seen_at = ?, last_verified_at = ? WHERE id = ?").run(
+      oneDayAgo,
+      oneDayAgo,
+      freshCar.id,
+    );
+
+    // Pending community report on deadCar must be resolved when queue deactivates it
+    db.prepare(
+      `INSERT INTO car_availability_reports (
+        carro_id, car_ref, car_title, reason, reporter_user, reporter_fingerprint,
+        dedup_key, status, created, updated
+      ) VALUES (?, ?, ?, 'unavailable', 'u1', 'fp1', ?, 'pending', ?, ?)`,
+    ).run(deadCar.id, deadCar.ref, "HB20", `${deadCar.id}::u1`, fourDaysAgo, fourDaysAgo);
+
+    const enq = await enqueueStaleCarrosForVerification({
+      staleDays: 3,
+      maxAttempts: 3,
+      now,
+    });
+    expect(enq).toEqual({ scanned: 3, created: 3, requeued: 0, skipped: 0 });
+    expect(await CarrosRepository.getVerificationQueueItemByRef(freshCar.ref)).toBeNull();
+    expect(await CarrosRepository.getVerificationQueueItemByRef(hiddenCar.ref)).toBeNull();
+
+    // First batch: dead -> inactive, live -> active, blocked -> unknown (attempt 1/3)
+    const batch1 = await processVerificationQueueBatch({
+      batchSize: 10,
+      now,
+      retryBaseMinutes: 15,
+      verifyBatchFn: async () =>
+        new Map([
+          [deadCar.ref, { status: "inactive", reason: "puppeteer_unavailable_marker" }],
+          [liveCar.ref, { status: "active", reason: "puppeteer_live" }],
+          [
+            blockedCar.ref,
+            {
+              status: "unknown",
+              reason: "puppeteer_http_403",
+              httpStatus: 403,
+              pageTitle: "Attention Required! | Cloudflare",
+              checkedVia: "puppeteer",
+            },
+          ],
+        ]),
+    });
+
+    expect(batch1).toEqual({
+      reclaimed: 0,
+      claimed: 3,
+      verifiedActive: 1,
+      deactivated: 1,
+      retried: 1,
+      needsReview: 0,
+      skipped: 0,
+    });
+
+    const deadAfter = await CarrosRepository.getById(deadCar.id);
+    expect(deadAfter?.listingStatus).toBe("unavailable");
+    expect(await adapter.isRefBlocked(deadCar.ref)).toBe(true);
+    expect((await CarrosRepository.getHistoryByRef(deadCar.ref)).some((h) => h.eventType === "status_change")).toBe(true);
+    expect(await CarrosRepository.getPendingReports(10)).toHaveLength(0);
+    expect((await CarrosRepository.getVerificationQueueItemByRef(deadCar.ref))?.status).toBe("deactivated");
+
+    const liveAfter = await CarrosRepository.getById(liveCar.id);
+    expect(liveAfter?.listingStatus).toBe("active");
+    expect(liveAfter?.lastVerifiedAt?.toISOString()).toBe(now.toISOString());
+    expect((await CarrosRepository.getVerificationQueueItemByRef(liveCar.ref))?.status).toBe("verified_active");
+
+    const blockedAfter1 = await CarrosRepository.getById(blockedCar.id);
+    expect(blockedAfter1?.listingStatus).toBe("active");
+    expect(blockedAfter1?.lastVerifiedAt?.toISOString()).toBe(fourDaysAgo);
+    const blockedQueue1 = await CarrosRepository.getVerificationQueueItemByRef(blockedCar.ref);
+    expect(blockedQueue1?.status).toBe("pending");
+    expect(blockedQueue1?.attempts).toBe(1);
+    expect(blockedQueue1?.lastError).toContain("HTTP 403");
+    expect(blockedQueue1?.nextAttemptAt?.getTime()).toBe(now.getTime() + 15 * 60_000);
+
+    // Attempt 2 at +15m -> still unknown, next retry in +60m
+    const t2 = new Date(now.getTime() + 16 * 60_000);
+    const batch2 = await processVerificationQueueBatch({
+      batchSize: 10,
+      now: t2,
+      retryBaseMinutes: 15,
+      verifyBatchFn: async () =>
+        new Map([
+          [blockedCar.ref, { status: "unknown", reason: "puppeteer_http_403", httpStatus: 403, checkedVia: "puppeteer" }],
+        ]),
+    });
+    expect(batch2.retried).toBe(1);
+    const blockedQueue2 = await CarrosRepository.getVerificationQueueItemByRef(blockedCar.ref);
+    expect(blockedQueue2?.attempts).toBe(2);
+    expect(blockedQueue2?.nextAttemptAt?.getTime()).toBe(t2.getTime() + 60 * 60_000);
+
+    // Attempt 3 at +76m -> transitions to needs_review; car stays active with untouched last_verified_at
+    const t3 = new Date(t2.getTime() + 61 * 60_000);
+    const batch3 = await processVerificationQueueBatch({
+      batchSize: 10,
+      now: t3,
+      retryBaseMinutes: 15,
+      verifyBatchFn: async () =>
+        new Map([
+          [blockedCar.ref, { status: "unknown", reason: "puppeteer_anti_bot_challenge", checkedVia: "puppeteer" }],
+        ]),
+    });
+    expect(batch3.needsReview).toBe(1);
+    expect((await CarrosRepository.getVerificationQueueItemByRef(blockedCar.ref))?.status).toBe("needs_review");
+    expect((await CarrosRepository.getById(blockedCar.id))?.lastVerifiedAt?.toISOString()).toBe(fourDaysAgo);
+
+    // Auto enqueue must NOT overwrite needs_review, whereas manual enqueue resets it with priority 10
+    const autoAgain = await enqueueStaleCarrosForVerification({ staleDays: 3, now: t3 });
+    expect(autoAgain.skipped).toBeGreaterThanOrEqual(1);
+    expect((await CarrosRepository.getVerificationQueueItemByRef(blockedCar.ref))?.status).toBe("needs_review");
+
+    const manualReset = await CarrosRepository.enqueueVerificationItem(
+      {
+        carroId: blockedCar.id,
+        carRef: blockedCar.ref,
+        carTitle: "VW Polo TSI 2023",
+        portal: "OLX Carros",
+        city: "Joinville",
+        price: 89000,
+        staleDays: 4,
+        source: "admin_manual",
+        priority: 10,
+        maxAttempts: 3,
+        now: t3,
+      },
+      { forceResetNeedsReview: true },
+    );
+    expect(manualReset.action).toBe("requeued");
+    const resetQueue = await CarrosRepository.getVerificationQueueItemByRef(blockedCar.ref);
+    expect(resetQueue?.status).toBe("pending");
+    expect(resetQueue?.priority).toBe(10);
+
+    // Simulate stale processing lock reclamation
+    db.prepare("UPDATE car_verification_queue SET status = 'processing', locked_at = ? WHERE car_ref = ?").run(
+      new Date(t3.getTime() - 20 * 60_000).toISOString(),
+      blockedCar.ref,
+    );
+    let verifyCalledForManual = false;
+    const batchManual = await processVerificationQueueBatch({
+      batchSize: 10,
+      now: t3,
+      lockTimeoutMinutes: 15,
+      verifyBatchFn: async (refs) => {
+        verifyCalledForManual = refs.includes(blockedCar.ref);
+        return new Map([[blockedCar.ref, { status: "active", reason: "puppeteer_live" }]]);
+      },
+    });
+    expect(batchManual.reclaimed).toBe(1);
+    expect(batchManual.verifiedActive).toBe(1);
+    expect(verifyCalledForManual).toBe(true);
+
+    // Stale_auto item refreshed by crawler after enqueuedAt skips verifyBatchFn
+    const refreshedCar = await CarrosRepository.create({
+      ref: "https://sc.olx.com.br/norte-de-santa-catarina/autos-e-pecas/carros-vans-e-utilitarios/tcross-refresh-555",
+      text_description: "VW T-Cross 2022",
+      id_listing: "listing-olx-carros",
+      features: { price: 102000, year: 2022, mileage_km: 30000, city: "Joinville" },
+    });
+    const tEnq = new Date(t3.getTime() + 1000);
+    await CarrosRepository.enqueueVerificationItem({
+      carroId: refreshedCar.id,
+      carRef: refreshedCar.ref,
+      carTitle: "VW T-Cross 2022",
+      portal: "OLX Carros",
+      city: "Joinville",
+      price: 102000,
+      staleDays: 4,
+      source: "stale_auto",
+      priority: 0,
+      maxAttempts: 3,
+      now: tEnq,
+    });
+    await CarrosRepository.touchVerified(
+      refreshedCar.id,
+      new Date(tEnq.getTime() + 5000),
+      true,
+    );
+    let verifyCalledForRefreshed = false;
+    const batchRefreshed = await processVerificationQueueBatch({
+      batchSize: 10,
+      now: new Date(tEnq.getTime() + 10_000),
+      verifyBatchFn: async () => {
+        verifyCalledForRefreshed = true;
+        return new Map();
+      },
+    });
+    expect(batchRefreshed.skipped).toBe(1);
+    expect(verifyCalledForRefreshed).toBe(false);
+    expect((await CarrosRepository.getVerificationQueueItemByRef(refreshedCar.ref))?.lastReason).toBe(
+      "refreshed_by_crawler",
+    );
+  });
 });
 
 describe("alert-matcher unit tests", () => {
@@ -544,6 +787,7 @@ describe("PocketBaseAdapter unit tests (mocked client)", () => {
       "car_crawler_logs",
       "car_blocked_refs",
       "car_availability_reports",
+      "car_verification_queue",
     ]);
     const carrosCol = createdCollections.find((c) => c.name === "carros_temp");
     expect(carrosCol?.indexes?.length).toBeGreaterThanOrEqual(5);

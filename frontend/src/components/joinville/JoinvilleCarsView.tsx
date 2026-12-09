@@ -4,6 +4,7 @@ import {
   BellPlus,
   Calendar,
   Car,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Clock,
@@ -13,6 +14,7 @@ import {
   Gauge,
   Heart,
   History,
+  ListChecks,
   Loader2,
   MapPin,
   RefreshCw,
@@ -33,6 +35,7 @@ import {
   fetchPagedCarListings,
   isRequestAbortError,
   setCarGlobalHidden,
+  STALE_VERIFICATION_DAYS,
   submitUnavailableReport,
   updateCarCuration,
   type CarFacetsAndStats,
@@ -41,6 +44,7 @@ import {
   type UnavailableReason,
   type VisibilityMode,
 } from '../../services/pocketbase';
+import { enqueueCarForVerification } from '../../services/admin';
 import { useAuth } from '../../contexts/AuthContext';
 import type { CarAlertInput } from '../../services/alerts';
 import {
@@ -151,6 +155,8 @@ export default function JoinvilleCarsView({
   const [reportTarget, setReportTarget] = useState<CarListingItem | null>(null);
   const [reportReason, setReportReason] = useState<UnavailableReason>('sold');
   const [submittingReport, setSubmittingReport] = useState(false);
+  const [enqueuingCarId, setEnqueuingCarId] = useState<string | null>(null);
+  const [enqueuedCarIds, setEnqueuedCarIds] = useState<Record<string, boolean>>({});
 
   const favCount = useMemo(
     () => Object.values(curationMap).filter((p) => p.favorite && !p.hidden).length,
@@ -672,6 +678,23 @@ export default function JoinvilleCarsView({
   function handleOpenReportUnavailable(car: CarListingItem) {
     setReportTarget(car);
     setReportReason('sold');
+  }
+
+  async function handleEnqueueCarVerification(car: CarListingItem) {
+    setEnqueuingCarId(car.id);
+    try {
+      const action = await enqueueCarForVerification(pb, car, 'admin_manual');
+      setEnqueuedCarIds((prev) => ({ ...prev, [car.id]: true }));
+      showNotice(
+        action === 'created'
+          ? 'Anúncio enviado para a fila de verificação.'
+          : 'Anúncio atualizado na fila de verificação com prioridade alta.',
+      );
+    } catch {
+      showNotice('Não foi possível enviar o anúncio para a fila agora.');
+    } finally {
+      setEnqueuingCarId(null);
+    }
   }
 
   async function handleConfirmUnavailableReport() {
@@ -1511,6 +1534,11 @@ export default function JoinvilleCarsView({
               const thumb = firstImg?.thumbUrl;
               const diffPct = car.fipeDiffPct;
               const isBelow = diffPct !== null && diffPct <= 0;
+              const daysSinceVerify = getDaysSinceIso(car.lastVerifiedAt || car.lastSeenAt);
+              const isStale =
+                car.listingStatus === 'active' &&
+                daysSinceVerify !== null &&
+                daysSinceVerify >= STALE_VERIFICATION_DAYS;
 
               return (
                 <article
@@ -1628,33 +1656,28 @@ export default function JoinvilleCarsView({
                         </span>
                       </p>
 
-                      {(() => {
-                        const daysSinceVerify = getDaysSinceIso(car.lastVerifiedAt || car.lastSeenAt);
-                        return (
-                          <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px] text-[#707070] dark:text-[#a1a1aa] tabular-nums">
-                            {car.publishedAt ? (
-                              <span className="inline-flex items-center gap-1 min-w-0">
-                                <Calendar className="w-3 h-3 text-[#3ecf8e] shrink-0" aria-hidden="true" />
-                                <span className="truncate">
-                                  Anunciado em {formatDateShortBR(car.publishedAt)} ({formatPublishedRelativeBR(car.publishedAt)})
-                                </span>
-                              </span>
-                            ) : (
-                              <span className="inline-flex items-center gap-1 min-w-0">
-                                <Clock className="w-3 h-3 shrink-0 opacity-75" aria-hidden="true" />
-                                <span className="truncate">
-                                  Coletado em {formatDateShortBR(car.firstSeenAt)}
-                                </span>
-                              </span>
-                            )}
-                            {car.listingStatus === 'active' && daysSinceVerify !== null && daysSinceVerify >= 3 && (
-                              <span className="inline-flex items-center h-4 px-1.5 rounded-[3px] text-[10px] font-medium bg-amber-500/10 text-amber-700 dark:text-amber-300 border border-amber-500/30 shrink-0">
-                                Sem verificação há {daysSinceVerify}d
-                              </span>
-                            )}
-                          </div>
-                        );
-                      })()}
+                      <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px] text-[#707070] dark:text-[#a1a1aa] tabular-nums">
+                        {car.publishedAt ? (
+                          <span className="inline-flex items-center gap-1 min-w-0">
+                            <Calendar className="w-3 h-3 text-[#3ecf8e] shrink-0" aria-hidden="true" />
+                            <span className="truncate">
+                              Anunciado em {formatDateShortBR(car.publishedAt)} ({formatPublishedRelativeBR(car.publishedAt)})
+                            </span>
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 min-w-0">
+                            <Clock className="w-3 h-3 shrink-0 opacity-75" aria-hidden="true" />
+                            <span className="truncate">
+                              Coletado em {formatDateShortBR(car.firstSeenAt)}
+                            </span>
+                          </span>
+                        )}
+                        {isStale && (
+                          <span className="inline-flex items-center h-4 px-1.5 rounded-[3px] text-[10px] font-medium bg-amber-500/10 text-amber-700 dark:text-amber-300 border border-amber-500/30 shrink-0">
+                            Sem verificação há {daysSinceVerify}d
+                          </span>
+                        )}
+                      </div>
                     </div>
 
                     <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-[#ededed] dark:border-[#27272a]">
@@ -1714,6 +1737,32 @@ export default function JoinvilleCarsView({
                             className="h-8 w-8 inline-flex items-center justify-center rounded-[6px] border border-[#dfdfdf] dark:border-[#27272a] bg-[#fafafa] dark:bg-[#121212] text-[#707070] dark:text-[#a1a1aa] hover:border-rose-500/40 hover:text-rose-600 dark:hover:text-rose-300 cursor-pointer"
                           >
                             <Ban className="w-3.5 h-3.5" aria-hidden="true" />
+                          </button>
+                        )}
+
+                        {isAdmin && isStale && (
+                          <button
+                            type="button"
+                            disabled={enqueuingCarId === car.id}
+                            aria-label="Enviar anúncio para a fila de verificação"
+                            title="Enviar para fila de verificação"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleEnqueueCarVerification(car);
+                            }}
+                            className={`h-8 w-8 inline-flex items-center justify-center rounded-[6px] border cursor-pointer disabled:opacity-50 ${
+                              enqueuedCarIds[car.id]
+                                ? 'bg-[#3ecf8e]/15 text-[#15803d] dark:text-[#3ecf8e] border-[#3ecf8e]/40'
+                                : 'bg-[#fafafa] dark:bg-[#121212] text-[#707070] dark:text-[#a1a1aa] border-[#dfdfdf] dark:border-[#27272a] hover:border-[#3ecf8e]/50 hover:text-[#15803d] dark:hover:text-[#3ecf8e]'
+                            }`}
+                          >
+                            {enqueuingCarId === car.id ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                            ) : enqueuedCarIds[car.id] ? (
+                              <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+                            ) : (
+                              <ListChecks className="w-3.5 h-3.5" aria-hidden="true" />
+                            )}
                           </button>
                         )}
                       </div>

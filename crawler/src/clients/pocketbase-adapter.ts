@@ -26,6 +26,12 @@ import {
   type DbAdapter,
   type ListingRow,
   type ListingUpdate,
+  type VerificationQueueCounts,
+  type VerificationQueueEnqueueInput,
+  type VerificationQueuePatch,
+  type VerificationQueueRow,
+  type VerificationQueueSource,
+  type VerificationQueueStatus,
 } from "./db-adapter";
 
 export const PB_CAR_COLLECTIONS = {
@@ -39,6 +45,7 @@ export const PB_CAR_COLLECTIONS = {
   ALERT_NOTIFICATIONS: "car_alert_notifications",
   BLOCKED_REFS: "car_blocked_refs",
   AVAILABILITY_REPORTS: "car_availability_reports",
+  VERIFICATION_QUEUE: "car_verification_queue",
 } as const;
 
 const ADMIN_API_RULE = '@request.auth.role = "admin"';
@@ -149,6 +156,7 @@ const CARROS_TEMP_INDEXES: string[] = [
   "CREATE INDEX idx_carros_status_seen ON carros_temp (listing_status, last_seen_at DESC)",
   "CREATE INDEX idx_carros_published_at ON carros_temp (published_at DESC)",
   "CREATE INDEX idx_carros_hidden_status ON carros_temp (is_hidden, listing_status, last_seen_at DESC)",
+  "CREATE INDEX idx_carros_verified_status ON carros_temp (is_hidden, listing_status, last_verified_at, last_seen_at)",
 ];
 
 const CARROS_HISTORY_FIELDS: CollectionFieldSpec[] = [
@@ -261,6 +269,36 @@ const CAR_AVAILABILITY_REPORTS_INDEXES: string[] = [
   "CREATE INDEX idx_avail_report_ref ON car_availability_reports (car_ref)",
 ];
 
+const CAR_VERIFICATION_QUEUE_FIELDS: CollectionFieldSpec[] = [
+  { name: "carro_id", type: "text", required: true },
+  { name: "car_ref", type: "text", required: true },
+  { name: "car_title", type: "text" },
+  { name: "portal", type: "text" },
+  { name: "city", type: "text" },
+  { name: "price", type: "number" },
+  { name: "stale_days", type: "number" },
+  { name: "status", type: "text", required: true },
+  { name: "source", type: "text" },
+  { name: "priority", type: "number" },
+  { name: "attempts", type: "number" },
+  { name: "max_attempts", type: "number" },
+  { name: "last_result", type: "text" },
+  { name: "last_reason", type: "text" },
+  { name: "last_error", type: "text" },
+  { name: "enqueued_at", type: "date" },
+  { name: "next_attempt_at", type: "date" },
+  { name: "locked_at", type: "date" },
+  { name: "last_attempt_at", type: "date" },
+  { name: "completed_at", type: "date" },
+  ...AUTODATE_FIELDS,
+];
+
+const CAR_VERIFICATION_QUEUE_INDEXES: string[] = [
+  "CREATE UNIQUE INDEX idx_verif_queue_ref ON car_verification_queue (car_ref)",
+  "CREATE INDEX idx_verif_queue_status_next ON car_verification_queue (status, priority DESC, next_attempt_at ASC)",
+  "CREATE INDEX idx_verif_queue_carro ON car_verification_queue (carro_id)",
+];
+
 const BATCH_CHUNK_SIZE = 40;
 const MAX_UPLOAD_IMAGES_PER_CAR = 6;
 
@@ -300,6 +338,10 @@ function toDate(val: unknown): Date | null {
     return Number.isNaN(d.getTime()) ? null : d;
   }
   return null;
+}
+
+function toPbDateFilter(date: Date): string {
+  return date.toISOString().replace("T", " ");
 }
 
 function serializeJsonField(val: unknown): string | null {
@@ -495,6 +537,62 @@ function toListingRow(record: Record<string, unknown>): ListingRow {
     url: typeof record.url === "string" ? record.url : null,
     maxPages: typeof record.max_pages === "number" ? record.max_pages : 50,
     delayMs: typeof record.delay_ms === "number" ? record.delay_ms : 2500,
+    created: toDate(record.created),
+    updated: toDate(record.updated),
+  };
+}
+
+function toVerificationQueueRow(record: Record<string, unknown>): VerificationQueueRow {
+  const statusRaw = String(record.status ?? "pending").trim();
+  const status: VerificationQueueStatus =
+    statusRaw === "processing" ||
+    statusRaw === "verified_active" ||
+    statusRaw === "deactivated" ||
+    statusRaw === "needs_review"
+      ? statusRaw
+      : "pending";
+  const sourceRaw = String(record.source ?? "stale_auto").trim();
+  const source: VerificationQueueSource =
+    sourceRaw === "admin_manual" || sourceRaw === "user_report"
+      ? sourceRaw
+      : "stale_auto";
+
+  return {
+    id: String(record.id),
+    carroId: String(record.carro_id ?? ""),
+    carRef: String(record.car_ref ?? ""),
+    carTitle: String(record.car_title ?? ""),
+    portal: String(record.portal ?? ""),
+    city: String(record.city ?? ""),
+    price: typeof record.price === "number" && Number.isFinite(record.price) ? record.price : 0,
+    staleDays:
+      typeof record.stale_days === "number" && Number.isFinite(record.stale_days)
+        ? record.stale_days
+        : 0,
+    status,
+    source,
+    priority:
+      typeof record.priority === "number" && Number.isFinite(record.priority)
+        ? record.priority
+        : 0,
+    attempts:
+      typeof record.attempts === "number" && Number.isFinite(record.attempts)
+        ? record.attempts
+        : 0,
+    maxAttempts:
+      typeof record.max_attempts === "number" &&
+      Number.isFinite(record.max_attempts) &&
+      record.max_attempts > 0
+        ? record.max_attempts
+        : 3,
+    lastResult: String(record.last_result ?? ""),
+    lastReason: String(record.last_reason ?? ""),
+    lastError: String(record.last_error ?? ""),
+    enqueuedAt: toDate(record.enqueued_at),
+    nextAttemptAt: toDate(record.next_attempt_at),
+    lockedAt: toDate(record.locked_at),
+    lastAttemptAt: toDate(record.last_attempt_at),
+    completedAt: toDate(record.completed_at),
     created: toDate(record.created),
     updated: toDate(record.updated),
   };
@@ -1038,6 +1136,19 @@ export class PocketBaseAdapter implements DbAdapter {
       },
     );
 
+    await this.ensureCollectionExists(
+      PB_CAR_COLLECTIONS.VERIFICATION_QUEUE,
+      CAR_VERIFICATION_QUEUE_FIELDS,
+      {
+        listRule: ADMIN_API_RULE,
+        viewRule: ADMIN_API_RULE,
+        createRule: ADMIN_API_RULE,
+        updateRule: ADMIN_API_RULE,
+        deleteRule: ADMIN_API_RULE,
+        indexes: CAR_VERIFICATION_QUEUE_INDEXES,
+      },
+    );
+
     try {
       const existing = await this.pb
         .collection(PB_CAR_COLLECTIONS.LISTINGS)
@@ -1541,47 +1652,62 @@ export class PocketBaseAdapter implements DbAdapter {
     idListing?: string,
   ): Promise<CarroRow[]> {
     await this.ensureAuth();
-    const cutoffIso = seenBefore.toISOString();
-    const statusClause = 'is_hidden != true && (listing_status = "" || listing_status = "active")';
+    const cutoffStr = toPbDateFilter(seenBefore);
+    const statusClause =
+      'is_hidden != true && (listing_status = "" || listing_status = "active")';
     const baseFilter = idListing
       ? this.pb.filter(`${statusClause} && id_listing = {:lid}`, { lid: idListing })
       : statusClause;
     const cutoffFilter = this.pb.filter(
-      `${baseFilter} && (last_seen_at = "" || last_seen_at < {:cutoff})`,
-      { cutoff: cutoffIso },
+      `${baseFilter} && ((last_verified_at != "" && last_verified_at < {:cutoff}) || (last_verified_at = "" && (last_seen_at = "" || last_seen_at < {:cutoff})))`,
+      { cutoff: cutoffStr },
     );
 
-    const perPage = Math.min(Math.max(limit * 2, 100), 500);
-    let res: { items: Array<Record<string, unknown>> };
-    try {
-      res = await this.pb
-        .collection(PB_CAR_COLLECTIONS.CARROS)
-        .getList<Record<string, unknown>>(1, perPage, {
-          filter: cutoffFilter,
-          sort: "last_verified_at,last_seen_at,updated",
-        });
-    } catch (err) {
-      if (getHttpStatus(err) === 400) {
+    const perPage = 200;
+    const cutoffMs = seenBefore.getTime();
+    const collected: CarroRow[] = [];
+    let page = 1;
+    let useFallbackFilter = false;
+
+    while (collected.length < limit) {
+      let res: { items: Array<Record<string, unknown>>; totalPages?: number };
+      try {
         res = await this.pb
           .collection(PB_CAR_COLLECTIONS.CARROS)
-          .getList<Record<string, unknown>>(1, perPage, {
-            filter: baseFilter,
-            sort: "last_seen_at,updated",
+          .getList<Record<string, unknown>>(page, perPage, {
+            filter: useFallbackFilter ? baseFilter : cutoffFilter,
+            sort: useFallbackFilter
+              ? "last_seen_at,updated"
+              : "last_verified_at,last_seen_at,updated",
           });
-      } else {
+      } catch (err) {
+        if (getHttpStatus(err) === 400 && !useFallbackFilter) {
+          useFallbackFilter = true;
+          page = 1;
+          collected.length = 0;
+          continue;
+        }
         throw err;
       }
-    }
 
-    const cutoffMs = seenBefore.getTime();
-    return res.items
-      .map(toCarroRow)
-      .filter((row) => {
+      if (res.items.length === 0) break;
+
+      for (const raw of res.items) {
+        const row = toCarroRow(raw);
         const refTime =
           row.lastVerifiedAt ?? row.lastSeenAt ?? row.updated ?? row.created;
-        return refTime ? refTime.getTime() < cutoffMs : true;
-      })
-      .slice(0, limit);
+        if (refTime ? refTime.getTime() < cutoffMs : true) {
+          collected.push(row);
+          if (collected.length >= limit) break;
+        }
+      }
+
+      const totalPages = Math.max(1, res.totalPages ?? 1);
+      if (page >= totalPages) break;
+      page++;
+    }
+
+    return collected.slice(0, limit);
   }
 
   async getActiveCarrosPastHardTtl(
@@ -1589,11 +1715,12 @@ export class PocketBaseAdapter implements DbAdapter {
     limit: number,
   ): Promise<CarroRow[]> {
     await this.ensureAuth();
-    const cutoffIso = seenBefore.toISOString();
-    const baseFilter = 'is_hidden != true && (listing_status = "" || listing_status = "active")';
+    const cutoffStr = toPbDateFilter(seenBefore);
+    const baseFilter =
+      'is_hidden != true && (listing_status = "" || listing_status = "active")';
     const cutoffFilter = this.pb.filter(
       `${baseFilter} && (last_seen_at = "" || last_seen_at < {:cutoff})`,
-      { cutoff: cutoffIso },
+      { cutoff: cutoffStr },
     );
     const perPage = Math.min(Math.max(limit, 100), 500);
     let res: { items: Array<Record<string, unknown>> };
@@ -1818,6 +1945,266 @@ export class PocketBaseAdapter implements DbAdapter {
       if (isMissingCollectionError(err)) return 0;
       throw err;
     }
+  }
+
+  async enqueueVerificationItem(
+    input: VerificationQueueEnqueueInput,
+    options?: { forceResetNeedsReview?: boolean },
+  ): Promise<{ action: "created" | "requeued" | "skipped"; id: string }> {
+    await this.ensureAuth();
+    const cleanRef = input.carRef.trim();
+    const nowIso = input.now.toISOString();
+    const forceResetNeedsReview = Boolean(options?.forceResetNeedsReview);
+
+    const findExisting = async (): Promise<Record<string, unknown> | null> => {
+      try {
+        return await this.pb
+          .collection(PB_CAR_COLLECTIONS.VERIFICATION_QUEUE)
+          .getFirstListItem<Record<string, unknown>>(
+            this.pb.filter("car_ref = {:ref}", { ref: cleanRef }),
+          );
+      } catch (err) {
+        if (isNotFoundError(err)) return null;
+        throw err;
+      }
+    };
+
+    const handleExisting = async (
+      existingRec: Record<string, unknown>,
+    ): Promise<{ action: "created" | "requeued" | "skipped"; id: string }> => {
+      const existing = toVerificationQueueRow(existingRec);
+      if (existing.status === "pending" || existing.status === "processing") {
+        if (input.priority > existing.priority || forceResetNeedsReview) {
+          await this.pb
+            .collection(PB_CAR_COLLECTIONS.VERIFICATION_QUEUE)
+            .update(existing.id, {
+              priority: Math.max(existing.priority, input.priority),
+              source: input.source,
+              stale_days: input.staleDays,
+              car_title: input.carTitle,
+              price: input.price,
+              ...(existing.status === "pending" ? { next_attempt_at: nowIso } : {}),
+            });
+        }
+        return { action: "skipped", id: existing.id };
+      }
+
+      if (existing.status === "needs_review" && !forceResetNeedsReview) {
+        return { action: "skipped", id: existing.id };
+      }
+
+      await this.pb
+        .collection(PB_CAR_COLLECTIONS.VERIFICATION_QUEUE)
+        .update(existing.id, {
+          carro_id: input.carroId,
+          car_title: input.carTitle,
+          portal: input.portal,
+          city: input.city,
+          price: input.price,
+          stale_days: input.staleDays,
+          status: "pending",
+          source: input.source,
+          priority: input.priority,
+          attempts: 0,
+          max_attempts: input.maxAttempts,
+          last_result: "",
+          last_reason: "",
+          last_error: "",
+          enqueued_at: nowIso,
+          next_attempt_at: nowIso,
+          locked_at: "",
+          completed_at: "",
+        });
+      return { action: "requeued", id: existing.id };
+    };
+
+    const existingRec = await findExisting();
+    if (existingRec) {
+      return handleExisting(existingRec);
+    }
+
+    try {
+      const created = await this.pb
+        .collection(PB_CAR_COLLECTIONS.VERIFICATION_QUEUE)
+        .create<{ id: string }>({
+          carro_id: input.carroId,
+          car_ref: cleanRef,
+          car_title: input.carTitle,
+          portal: input.portal,
+          city: input.city,
+          price: input.price,
+          stale_days: input.staleDays,
+          status: "pending",
+          source: input.source,
+          priority: input.priority,
+          attempts: 0,
+          max_attempts: input.maxAttempts,
+          last_result: "",
+          last_reason: "",
+          last_error: "",
+          enqueued_at: nowIso,
+          next_attempt_at: nowIso,
+          locked_at: "",
+          completed_at: "",
+        });
+      return { action: "created", id: created.id };
+    } catch (err) {
+      if (getHttpStatus(err) === 400) {
+        const raced = await findExisting().catch(() => null);
+        if (raced) {
+          return handleExisting(raced);
+        }
+      }
+      throw err;
+    }
+  }
+
+  async reclaimStaleVerificationLocks(lockedBefore: Date, now: Date): Promise<number> {
+    await this.ensureAuth();
+    try {
+      const cutoff = toPbDateFilter(lockedBefore);
+      const records = await this.pb
+        .collection(PB_CAR_COLLECTIONS.VERIFICATION_QUEUE)
+        .getFullList<{ id: string }>({
+          filter: this.pb.filter(
+            'status = "processing" && (locked_at = "" || locked_at < {:cutoff})',
+            { cutoff },
+          ),
+          fields: "id",
+        });
+      const nowIso = now.toISOString();
+      let reclaimed = 0;
+      for (const rec of records) {
+        await this.pb
+          .collection(PB_CAR_COLLECTIONS.VERIFICATION_QUEUE)
+          .update(rec.id, {
+            status: "pending",
+            locked_at: "",
+            next_attempt_at: nowIso,
+          });
+        reclaimed++;
+      }
+      return reclaimed;
+    } catch (err) {
+      if (isMissingCollectionError(err)) return 0;
+      throw err;
+    }
+  }
+
+  async claimPendingVerificationItems(
+    limit: number,
+    now: Date,
+  ): Promise<VerificationQueueRow[]> {
+    await this.ensureAuth();
+    try {
+      const nowFilter = toPbDateFilter(now);
+      const res = await this.pb
+        .collection(PB_CAR_COLLECTIONS.VERIFICATION_QUEUE)
+        .getList<Record<string, unknown>>(1, limit, {
+          filter: this.pb.filter(
+            'status = "pending" && (next_attempt_at = "" || next_attempt_at <= {:now})',
+            { now: nowFilter },
+          ),
+          sort: "-priority,next_attempt_at,enqueued_at",
+        });
+      const nowIso = now.toISOString();
+      const claimed: VerificationQueueRow[] = [];
+      for (const item of res.items) {
+        const updated = await this.pb
+          .collection(PB_CAR_COLLECTIONS.VERIFICATION_QUEUE)
+          .update<Record<string, unknown>>(String(item.id), {
+            status: "processing",
+            locked_at: nowIso,
+          });
+        claimed.push(toVerificationQueueRow(updated));
+      }
+      return claimed;
+    } catch (err) {
+      if (isMissingCollectionError(err)) return [];
+      throw err;
+    }
+  }
+
+  async updateVerificationQueueItem(
+    id: string,
+    patch: VerificationQueuePatch,
+  ): Promise<void> {
+    await this.ensureAuth();
+    const body: Record<string, unknown> = {};
+    if (patch.status !== undefined) body.status = patch.status;
+    if (patch.source !== undefined) body.source = patch.source;
+    if (patch.priority !== undefined) body.priority = patch.priority;
+    if (patch.attempts !== undefined) body.attempts = patch.attempts;
+    if (patch.maxAttempts !== undefined) body.max_attempts = patch.maxAttempts;
+    if (patch.staleDays !== undefined) body.stale_days = patch.staleDays;
+    if (patch.carTitle !== undefined) body.car_title = patch.carTitle;
+    if (patch.price !== undefined) body.price = patch.price;
+    if (patch.lastResult !== undefined) body.last_result = patch.lastResult;
+    if (patch.lastReason !== undefined) body.last_reason = patch.lastReason;
+    if (patch.lastError !== undefined) body.last_error = patch.lastError;
+    if (patch.nextAttemptAt !== undefined) {
+      body.next_attempt_at = patch.nextAttemptAt ? patch.nextAttemptAt.toISOString() : "";
+    }
+    if (patch.lockedAt !== undefined) {
+      body.locked_at = patch.lockedAt ? patch.lockedAt.toISOString() : "";
+    }
+    if (patch.lastAttemptAt !== undefined) {
+      body.last_attempt_at = patch.lastAttemptAt ? patch.lastAttemptAt.toISOString() : "";
+    }
+    if (patch.completedAt !== undefined) {
+      body.completed_at = patch.completedAt ? patch.completedAt.toISOString() : "";
+    }
+    await this.pb
+      .collection(PB_CAR_COLLECTIONS.VERIFICATION_QUEUE)
+      .update(id, body);
+  }
+
+  async getVerificationQueueItemByRef(
+    carRef: string,
+  ): Promise<VerificationQueueRow | null> {
+    await this.ensureAuth();
+    const cleanRef = carRef.trim();
+    if (!cleanRef) return null;
+    try {
+      const rec = await this.pb
+        .collection(PB_CAR_COLLECTIONS.VERIFICATION_QUEUE)
+        .getFirstListItem<Record<string, unknown>>(
+          this.pb.filter("car_ref = {:ref}", { ref: cleanRef }),
+        );
+      return toVerificationQueueRow(rec);
+    } catch (err) {
+      if (isNotFoundError(err) || isMissingCollectionError(err)) return null;
+      throw err;
+    }
+  }
+
+  async getVerificationQueueCounts(): Promise<VerificationQueueCounts> {
+    await this.ensureAuth();
+    const countStatus = async (status: VerificationQueueStatus): Promise<number> => {
+      try {
+        const res = await this.pb
+          .collection(PB_CAR_COLLECTIONS.VERIFICATION_QUEUE)
+          .getList(1, 1, {
+            filter: this.pb.filter("status = {:st}", { st: status }),
+            fields: "id",
+          });
+        return res.totalItems;
+      } catch (err) {
+        if (isMissingCollectionError(err)) return 0;
+        throw err;
+      }
+    };
+
+    const [pending, processing, verifiedActive, deactivated, needsReview] =
+      await Promise.all([
+        countStatus("pending"),
+        countStatus("processing"),
+        countStatus("verified_active"),
+        countStatus("deactivated"),
+        countStatus("needs_review"),
+      ]);
+
+    return { pending, processing, verifiedActive, deactivated, needsReview };
   }
 
   async deleteCarro(id: string): Promise<void> {

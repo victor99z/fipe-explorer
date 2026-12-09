@@ -8,12 +8,21 @@ import { resolveScraperForListing } from "./pages";
 import type { ExtractedCarListing } from "./pages/base-scraper";
 import { CarrosRepository } from "./repository/carros-repository";
 import { CrawlerRunsRepository } from "./repository/crawler-runs-repository";
+import { inferPortalName } from "./services/alert-matcher";
 import { backfillUnmatchedCarros, rematchAllCarrosFipe } from "./services/fipe-enricher";
 import {
   checkListingUrlAvailabilityDetailed,
   checkListingUrlWithPuppeteerPage,
   type ListingAvailabilityResult,
 } from "./services/listing-availability";
+import {
+  computeStaleDays,
+  enqueueStaleCarrosForVerification,
+  processVerificationQueueBatch,
+  resolveVerificationBatchSize,
+  resolveVerificationMaxAttempts,
+  resolveVerificationStaleDays,
+} from "./services/verification-queue";
 
 puppeteer.use(StealthPlugin());
 
@@ -28,6 +37,7 @@ interface CliOptions {
   backfillHistory: boolean;
   verifyStale: boolean;
   verifyReports: boolean;
+  verifyQueue: boolean;
   sampleLimit: number | null;
   allSites: boolean;
   siteFilter: string | null;
@@ -57,6 +67,7 @@ function parseCliArgs(argv: string[]): CliOptions {
   const backfillHistory = argv.includes("--backfill-history");
   const verifyStale = argv.includes("--verify-stale");
   const verifyReports = argv.includes("--verify-reports");
+  const verifyQueue = argv.includes("--verify-queue");
   const allSites = argv.includes("--all-sites");
   const daemon = argv.includes("--daemon");
   const siteArg = argv.find((arg) => arg.startsWith("--site="));
@@ -73,6 +84,7 @@ function parseCliArgs(argv: string[]): CliOptions {
     backfillHistory,
     verifyStale,
     verifyReports,
+    verifyQueue,
     sampleLimit,
     allSites,
     siteFilter,
@@ -303,17 +315,17 @@ async function runVerifyReportsPass(limit = 100): Promise<{
 async function runVerifyStalePass(params: {
   limit: number;
   minAgeHours: number;
-  ttlExpireHours: number;
+  ttlExpireHours?: number;
   hardTtlHours?: number;
 }): Promise<{
   checked: number;
   deactivated: number;
   renewed: number;
+  queued: number;
   hardExpired: number;
 }> {
   const now = new Date();
   const staleCutoff = new Date(now.getTime() - params.minAgeHours * 3_600_000);
-  const ttlCutoff = new Date(now.getTime() - params.ttlExpireHours * 3_600_000);
   const hardTtlCutoff = new Date(
     now.getTime() - (params.hardTtlHours ?? resolveHardTtlHours()) * 3_600_000,
   );
@@ -325,6 +337,7 @@ async function runVerifyStalePass(params: {
   let checked = 0;
   let deactivated = 0;
   let renewed = 0;
+  let queued = 0;
 
   const httpChecks = await runWithConcurrency(candidates, 4, async (row) => ({
     row,
@@ -355,6 +368,7 @@ async function runVerifyStalePass(params: {
         )
       : new Map<string, ListingAvailabilityResult>();
 
+  const maxAttempts = resolveVerificationMaxAttempts();
   for (const entry of unknownEntries) {
     const finalRes = pupResults.get(entry.row.ref) ?? entry.res;
     if (finalRes.status === "inactive") {
@@ -364,27 +378,50 @@ async function runVerifyStalePass(params: {
       await CarrosRepository.touchVerified(entry.row.id, now, true);
       renewed++;
     } else {
-      const lastSeen = entry.row.lastSeenAt ?? entry.row.updated ?? entry.row.created;
-      if (lastSeen && lastSeen.getTime() < ttlCutoff.getTime()) {
-        await CarrosRepository.markListingInactive(entry.row, "ttl_expired", now);
-        deactivated++;
-      } else {
-        await CarrosRepository.touchVerified(entry.row.id, now, false);
-      }
+      const title =
+        entry.row.textDescription?.trim() ||
+        [
+          entry.row.brand,
+          entry.row.model,
+          entry.row.version,
+          entry.row.year ? String(entry.row.year) : "",
+        ]
+          .filter(Boolean)
+          .join(" ") ||
+        entry.row.ref;
+      const enq = await CarrosRepository.enqueueVerificationItem(
+        {
+          carroId: entry.row.id,
+          carRef: entry.row.ref,
+          carTitle: title,
+          portal: inferPortalName(entry.row.ref),
+          city: entry.row.city ?? "",
+          price: entry.row.price ?? 0,
+          staleDays: computeStaleDays(entry.row, now),
+          source: "stale_auto",
+          priority: 0,
+          maxAttempts,
+          now,
+        },
+        { forceResetNeedsReview: false },
+      );
+      if (enq.action !== "skipped") queued++;
     }
   }
 
   let hardExpired = 0;
-  const hardTtlRows = await CarrosRepository.getActivePastHardTtl(
-    hardTtlCutoff,
-    500,
-  ).catch(() => []);
-  for (const row of hardTtlRows) {
-    await CarrosRepository.markListingInactive(row, "hard_ttl_expired", now);
-    hardExpired++;
+  if (process.env.STALE_HARD_TTL_ENABLED === "true") {
+    const hardTtlRows = await CarrosRepository.getActivePastHardTtl(
+      hardTtlCutoff,
+      500,
+    ).catch(() => []);
+    for (const row of hardTtlRows) {
+      await CarrosRepository.markListingInactive(row, "hard_ttl_expired", now);
+      hardExpired++;
+    }
   }
 
-  return { checked, deactivated, renewed, hardExpired };
+  return { checked, deactivated, renewed, queued, hardExpired };
 }
 
 function resolveIntervalMs(): number {
@@ -415,6 +452,7 @@ async function runSingleCrawlCycle(options: CliOptions): Promise<void> {
     backfillHistory,
     verifyStale,
     verifyReports,
+    verifyQueue,
     sampleLimit,
     allSites,
     siteFilter,
@@ -498,6 +536,22 @@ async function runSingleCrawlCycle(options: CliOptions): Promise<void> {
   if (verifyReports) {
     const res = await runVerifyReportsPass(sampleLimit ?? 100);
     Logger.info(res, "Completed community availability reports verification");
+    await CrawlerRunsRepository.flushLogs();
+    return;
+  }
+
+  if (verifyQueue) {
+    const enqueued = await enqueueStaleCarrosForVerification({
+      staleDays: resolveVerificationStaleDays(),
+      limit: sampleLimit ?? 500,
+    });
+    const processed = await processVerificationQueueBatch({
+      batchSize: sampleLimit ?? resolveVerificationBatchSize(),
+    });
+    Logger.info(
+      { enqueued, processed },
+      "Completed manual/stale verification queue batch",
+    );
     await CrawlerRunsRepository.flushLogs();
     return;
   }
@@ -644,19 +698,20 @@ async function runSingleCrawlCycle(options: CliOptions): Promise<void> {
   }
 
   try {
-    const staleCheck = await runVerifyStalePass({
+    const staleEnqueue = await enqueueStaleCarrosForVerification({
+      staleDays: resolveVerificationStaleDays(),
       limit: resolveStaleVerifyLimit(),
-      minAgeHours: 24,
-      ttlExpireHours: resolveTtlExpireHours(),
-      hardTtlHours: resolveHardTtlHours(),
     });
-    if (staleCheck.checked > 0 || staleCheck.hardExpired > 0) {
-      Logger.info(staleCheck, "Post-crawl stale availability pass finished");
+    if (staleEnqueue.created > 0 || staleEnqueue.requeued > 0) {
+      Logger.info(
+        staleEnqueue,
+        "Post-crawl enqueued stale ads for background verification",
+      );
     }
   } catch (err) {
     Logger.warn(
       { err: err instanceof Error ? err.message : String(err) },
-      "Post-crawl stale availability pass skipped",
+      "Post-crawl verification queue enqueue skipped",
     );
   }
 

@@ -1,4 +1,5 @@
 import { Database, type SQLQueryBindings } from "bun:sqlite";
+import { randomUUID } from "crypto";
 import { mkdirSync } from "fs";
 import { dirname } from "path";
 import { isNonCarListing } from "../utils/car-parser";
@@ -26,6 +27,12 @@ import {
   type DbAdapter,
   type ListingRow,
   type ListingUpdate,
+  type VerificationQueueCounts,
+  type VerificationQueueEnqueueInput,
+  type VerificationQueuePatch,
+  type VerificationQueueRow,
+  type VerificationQueueSource,
+  type VerificationQueueStatus,
 } from "./db-adapter";
 
 function resolveSqlitePath(rawUrl?: string): string {
@@ -222,6 +229,62 @@ function mapCrawlerRunRow(row: Record<string, unknown>): CrawlerRunRow {
   };
 }
 
+function mapVerificationQueueRow(row: Record<string, unknown>): VerificationQueueRow {
+  const statusRaw = String(row.status ?? "pending").trim();
+  const status: VerificationQueueStatus =
+    statusRaw === "processing" ||
+    statusRaw === "verified_active" ||
+    statusRaw === "deactivated" ||
+    statusRaw === "needs_review"
+      ? statusRaw
+      : "pending";
+  const sourceRaw = String(row.source ?? "stale_auto").trim();
+  const source: VerificationQueueSource =
+    sourceRaw === "admin_manual" || sourceRaw === "user_report"
+      ? sourceRaw
+      : "stale_auto";
+
+  return {
+    id: String(row.id),
+    carroId: String(row.carro_id ?? ""),
+    carRef: String(row.car_ref ?? ""),
+    carTitle: String(row.car_title ?? ""),
+    portal: String(row.portal ?? ""),
+    city: String(row.city ?? ""),
+    price: typeof row.price === "number" && Number.isFinite(row.price) ? row.price : 0,
+    staleDays:
+      typeof row.stale_days === "number" && Number.isFinite(row.stale_days)
+        ? row.stale_days
+        : 0,
+    status,
+    source,
+    priority:
+      typeof row.priority === "number" && Number.isFinite(row.priority)
+        ? row.priority
+        : 0,
+    attempts:
+      typeof row.attempts === "number" && Number.isFinite(row.attempts)
+        ? row.attempts
+        : 0,
+    maxAttempts:
+      typeof row.max_attempts === "number" &&
+      Number.isFinite(row.max_attempts) &&
+      row.max_attempts > 0
+        ? row.max_attempts
+        : 3,
+    lastResult: String(row.last_result ?? ""),
+    lastReason: String(row.last_reason ?? ""),
+    lastError: String(row.last_error ?? ""),
+    enqueuedAt: toDateOrNull(row.enqueued_at),
+    nextAttemptAt: toDateOrNull(row.next_attempt_at),
+    lockedAt: toDateOrNull(row.locked_at),
+    lastAttemptAt: toDateOrNull(row.last_attempt_at),
+    completedAt: toDateOrNull(row.completed_at),
+    created: toDateOrNull(row.created),
+    updated: toDateOrNull(row.updated),
+  };
+}
+
 export class SqliteAdapter implements DbAdapter {
   private db: Database;
   private initialized = false;
@@ -356,6 +419,40 @@ export class SqliteAdapter implements DbAdapter {
     `);
     this.db.run(
       "CREATE INDEX IF NOT EXISTS idx_avail_report_status ON car_availability_reports (status, created DESC);",
+    );
+
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS car_verification_queue (
+        id TEXT PRIMARY KEY,
+        carro_id TEXT NOT NULL,
+        car_ref TEXT NOT NULL UNIQUE,
+        car_title TEXT DEFAULT '',
+        portal TEXT DEFAULT '',
+        city TEXT DEFAULT '',
+        price REAL DEFAULT 0,
+        stale_days INTEGER DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'pending',
+        source TEXT DEFAULT 'stale_auto',
+        priority INTEGER NOT NULL DEFAULT 0,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 3,
+        last_result TEXT DEFAULT '',
+        last_reason TEXT DEFAULT '',
+        last_error TEXT DEFAULT '',
+        enqueued_at TEXT,
+        next_attempt_at TEXT,
+        locked_at TEXT,
+        last_attempt_at TEXT,
+        completed_at TEXT,
+        created TEXT,
+        updated TEXT
+      );
+    `);
+    this.db.run(
+      "CREATE INDEX IF NOT EXISTS idx_verif_queue_status_next ON car_verification_queue (status, priority DESC, next_attempt_at ASC);",
+    );
+    this.db.run(
+      "CREATE INDEX IF NOT EXISTS idx_verif_queue_carro ON car_verification_queue (carro_id);",
     );
 
     this.db.run(`
@@ -756,19 +853,21 @@ export class SqliteAdapter implements DbAdapter {
     idListing?: string,
   ): Promise<CarroRow[]> {
     const cutoff = seenBefore.toISOString();
+    const refExpr =
+      "COALESCE(NULLIF(last_verified_at, ''), NULLIF(last_seen_at, ''), NULLIF(updated, ''), created)";
     const sql = idListing
       ? `SELECT * FROM carros_temp
          WHERE is_hidden = 0
            AND (listing_status = '' OR listing_status = 'active')
            AND id_listing = ?
-           AND COALESCE(last_verified_at, last_seen_at, updated, created) < ?
-         ORDER BY COALESCE(last_verified_at, last_seen_at, updated, created) ASC
+           AND ${refExpr} < ?
+         ORDER BY ${refExpr} ASC
          LIMIT ?`
       : `SELECT * FROM carros_temp
          WHERE is_hidden = 0
            AND (listing_status = '' OR listing_status = 'active')
-           AND COALESCE(last_verified_at, last_seen_at, updated, created) < ?
-         ORDER BY COALESCE(last_verified_at, last_seen_at, updated, created) ASC
+           AND ${refExpr} < ?
+         ORDER BY ${refExpr} ASC
          LIMIT ?`;
     const rows = (
       idListing
@@ -783,13 +882,14 @@ export class SqliteAdapter implements DbAdapter {
     limit: number,
   ): Promise<CarroRow[]> {
     const cutoff = seenBefore.toISOString();
+    const seenExpr = "COALESCE(NULLIF(last_seen_at, ''), NULLIF(updated, ''), created)";
     const rows = this.db
       .prepare(
         `SELECT * FROM carros_temp
          WHERE is_hidden = 0
            AND (listing_status = '' OR listing_status = 'active')
-           AND COALESCE(last_seen_at, updated, created) < ?
-         ORDER BY COALESCE(last_seen_at, updated, created) ASC
+           AND ${seenExpr} < ?
+         ORDER BY ${seenExpr} ASC
          LIMIT ?`,
       )
       .all(cutoff, limit) as Record<string, unknown>[];
@@ -908,6 +1008,258 @@ export class SqliteAdapter implements DbAdapter {
       .prepare("SELECT COUNT(*) as cnt FROM car_availability_reports WHERE carro_id = ?")
       .get(carroId) as { cnt: number } | null;
     return Number(row?.cnt ?? 0);
+  }
+
+  async enqueueVerificationItem(
+    input: VerificationQueueEnqueueInput,
+    options?: { forceResetNeedsReview?: boolean },
+  ): Promise<{ action: "created" | "requeued" | "skipped"; id: string }> {
+    const cleanRef = input.carRef.trim();
+    const nowIso = input.now.toISOString();
+    const forceResetNeedsReview = Boolean(options?.forceResetNeedsReview);
+
+    const existingRaw = this.db
+      .prepare("SELECT * FROM car_verification_queue WHERE car_ref = ? LIMIT 1")
+      .get(cleanRef) as Record<string, unknown> | null;
+
+    if (existingRaw) {
+      const existing = mapVerificationQueueRow(existingRaw);
+      if (existing.status === "pending" || existing.status === "processing") {
+        if (input.priority > existing.priority || forceResetNeedsReview) {
+          this.db
+            .prepare(
+              `UPDATE car_verification_queue
+               SET priority = ?, source = ?, stale_days = ?, car_title = ?, price = ?,
+                   next_attempt_at = CASE WHEN status = 'pending' THEN ? ELSE next_attempt_at END,
+                   updated = ?
+               WHERE id = ?`,
+            )
+            .run(
+              Math.max(existing.priority, input.priority),
+              input.source,
+              input.staleDays,
+              input.carTitle,
+              input.price,
+              nowIso,
+              nowIso,
+              existing.id,
+            );
+        }
+        return { action: "skipped", id: existing.id };
+      }
+
+      if (existing.status === "needs_review" && !forceResetNeedsReview) {
+        return { action: "skipped", id: existing.id };
+      }
+
+      this.db
+        .prepare(
+          `UPDATE car_verification_queue
+           SET carro_id = ?, car_title = ?, portal = ?, city = ?, price = ?, stale_days = ?,
+               status = 'pending', source = ?, priority = ?, attempts = 0, max_attempts = ?,
+               last_result = '', last_reason = '', last_error = '',
+               enqueued_at = ?, next_attempt_at = ?, locked_at = NULL, completed_at = NULL, updated = ?
+           WHERE id = ?`,
+        )
+        .run(
+          input.carroId,
+          input.carTitle,
+          input.portal,
+          input.city,
+          input.price,
+          input.staleDays,
+          input.source,
+          input.priority,
+          input.maxAttempts,
+          nowIso,
+          nowIso,
+          nowIso,
+          existing.id,
+        );
+      return { action: "requeued", id: existing.id };
+    }
+
+    const id = randomUUID();
+    this.db
+      .prepare(
+        `INSERT INTO car_verification_queue (
+          id, carro_id, car_ref, car_title, portal, city, price, stale_days,
+          status, source, priority, attempts, max_attempts,
+          last_result, last_reason, last_error,
+          enqueued_at, next_attempt_at, locked_at, last_attempt_at, completed_at, created, updated
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, 0, ?, '', '', '', ?, ?, NULL, NULL, NULL, ?, ?)`,
+      )
+      .run(
+        id,
+        input.carroId,
+        cleanRef,
+        input.carTitle,
+        input.portal,
+        input.city,
+        input.price,
+        input.staleDays,
+        input.source,
+        input.priority,
+        input.maxAttempts,
+        nowIso,
+        nowIso,
+        nowIso,
+        nowIso,
+      );
+    return { action: "created", id };
+  }
+
+  async reclaimStaleVerificationLocks(lockedBefore: Date, now: Date): Promise<number> {
+    const nowIso = now.toISOString();
+    const res = this.db
+      .prepare(
+        `UPDATE car_verification_queue
+         SET status = 'pending', locked_at = NULL, next_attempt_at = ?, updated = ?
+         WHERE status = 'processing' AND (locked_at IS NULL OR locked_at = '' OR locked_at < ?)`,
+      )
+      .run(nowIso, nowIso, lockedBefore.toISOString());
+    return res.changes;
+  }
+
+  async claimPendingVerificationItems(
+    limit: number,
+    now: Date,
+  ): Promise<VerificationQueueRow[]> {
+    const nowIso = now.toISOString();
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM car_verification_queue
+         WHERE status = 'pending'
+           AND (next_attempt_at IS NULL OR next_attempt_at = '' OR next_attempt_at <= ?)
+         ORDER BY priority DESC, COALESCE(NULLIF(next_attempt_at, ''), enqueued_at) ASC, enqueued_at ASC
+         LIMIT ?`,
+      )
+      .all(nowIso, limit) as Record<string, unknown>[];
+
+    const claimed: VerificationQueueRow[] = [];
+    const stmt = this.db.prepare(
+      `UPDATE car_verification_queue
+       SET status = 'processing', locked_at = ?, updated = ?
+       WHERE id = ?`,
+    );
+    for (const raw of rows) {
+      const row = mapVerificationQueueRow(raw);
+      stmt.run(nowIso, nowIso, row.id);
+      claimed.push({
+        ...row,
+        status: "processing",
+        lockedAt: now,
+        updated: now,
+      });
+    }
+    return claimed;
+  }
+
+  async updateVerificationQueueItem(
+    id: string,
+    patch: VerificationQueuePatch,
+  ): Promise<void> {
+    const sets: string[] = ["updated = ?"];
+    const params: SQLQueryBindings[] = [new Date().toISOString()];
+
+    if (patch.status !== undefined) {
+      sets.push("status = ?");
+      params.push(patch.status);
+    }
+    if (patch.source !== undefined) {
+      sets.push("source = ?");
+      params.push(patch.source);
+    }
+    if (patch.priority !== undefined) {
+      sets.push("priority = ?");
+      params.push(patch.priority);
+    }
+    if (patch.attempts !== undefined) {
+      sets.push("attempts = ?");
+      params.push(patch.attempts);
+    }
+    if (patch.maxAttempts !== undefined) {
+      sets.push("max_attempts = ?");
+      params.push(patch.maxAttempts);
+    }
+    if (patch.staleDays !== undefined) {
+      sets.push("stale_days = ?");
+      params.push(patch.staleDays);
+    }
+    if (patch.carTitle !== undefined) {
+      sets.push("car_title = ?");
+      params.push(patch.carTitle);
+    }
+    if (patch.price !== undefined) {
+      sets.push("price = ?");
+      params.push(patch.price);
+    }
+    if (patch.lastResult !== undefined) {
+      sets.push("last_result = ?");
+      params.push(patch.lastResult);
+    }
+    if (patch.lastReason !== undefined) {
+      sets.push("last_reason = ?");
+      params.push(patch.lastReason);
+    }
+    if (patch.lastError !== undefined) {
+      sets.push("last_error = ?");
+      params.push(patch.lastError);
+    }
+    if (patch.nextAttemptAt !== undefined) {
+      sets.push("next_attempt_at = ?");
+      params.push(patch.nextAttemptAt ? patch.nextAttemptAt.toISOString() : null);
+    }
+    if (patch.lockedAt !== undefined) {
+      sets.push("locked_at = ?");
+      params.push(patch.lockedAt ? patch.lockedAt.toISOString() : null);
+    }
+    if (patch.lastAttemptAt !== undefined) {
+      sets.push("last_attempt_at = ?");
+      params.push(patch.lastAttemptAt ? patch.lastAttemptAt.toISOString() : null);
+    }
+    if (patch.completedAt !== undefined) {
+      sets.push("completed_at = ?");
+      params.push(patch.completedAt ? patch.completedAt.toISOString() : null);
+    }
+
+    params.push(id);
+    this.db
+      .prepare(`UPDATE car_verification_queue SET ${sets.join(", ")} WHERE id = ?`)
+      .run(...params);
+  }
+
+  async getVerificationQueueItemByRef(
+    carRef: string,
+  ): Promise<VerificationQueueRow | null> {
+    const cleanRef = carRef.trim();
+    if (!cleanRef) return null;
+    const row = this.db
+      .prepare("SELECT * FROM car_verification_queue WHERE car_ref = ? LIMIT 1")
+      .get(cleanRef) as Record<string, unknown> | null;
+    return row ? mapVerificationQueueRow(row) : null;
+  }
+
+  async getVerificationQueueCounts(): Promise<VerificationQueueCounts> {
+    const rows = this.db
+      .prepare("SELECT status, COUNT(*) as cnt FROM car_verification_queue GROUP BY status")
+      .all() as Array<{ status: string; cnt: number }>;
+    const counts: VerificationQueueCounts = {
+      pending: 0,
+      processing: 0,
+      verifiedActive: 0,
+      deactivated: 0,
+      needsReview: 0,
+    };
+    for (const r of rows) {
+      const cnt = Number(r.cnt ?? 0);
+      if (r.status === "pending") counts.pending = cnt;
+      else if (r.status === "processing") counts.processing = cnt;
+      else if (r.status === "verified_active") counts.verifiedActive = cnt;
+      else if (r.status === "deactivated") counts.deactivated = cnt;
+      else if (r.status === "needs_review") counts.needsReview = cnt;
+    }
+    return counts;
   }
 
   async patchCarro(id: string, data: CarroPatch): Promise<void> {
