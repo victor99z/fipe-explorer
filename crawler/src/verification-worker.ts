@@ -2,12 +2,17 @@ import { getAdapter } from "./clients/db";
 import { Logger } from "./config/logger";
 import { CrawlerRunsRepository } from "./repository/crawler-runs-repository";
 import {
+  createAdaptiveThrottleState,
   enqueueStaleCarrosForVerification,
+  evaluateBatchThrottle,
   processVerificationQueueBatch,
-  resolveVerificationBatchSize,
+  resolveEffectiveVerificationProfile,
+  resolveVerificationBacklogSleepMs,
   resolveVerificationPollIntervalMs,
   resolveVerificationScanIntervalMs,
+  resolveVerificationScanLimit,
   resolveVerificationStaleDays,
+  VerificationBrowserSession,
 } from "./services/verification-queue";
 
 interface WorkerCliOptions {
@@ -62,7 +67,7 @@ async function interruptibleSleep(
 async function main(): Promise<void> {
   const opts = parseArgs(process.argv.slice(2));
   const staleDays = opts.staleDays ?? resolveVerificationStaleDays();
-  const batchSize = opts.limit ?? resolveVerificationBatchSize();
+  const scanLimit = resolveVerificationScanLimit();
 
   if (!opts.daemon) {
     await getAdapter().ensureSchema();
@@ -70,7 +75,7 @@ async function main(): Promise<void> {
 
     const enqueued = await enqueueStaleCarrosForVerification({
       staleDays,
-      limit: opts.limit ?? 500,
+      limit: opts.limit ?? scanLimit,
     });
     Logger.info(enqueued, "Stale ads verification enqueue scan completed");
 
@@ -79,21 +84,60 @@ async function main(): Promise<void> {
       return;
     }
 
+    const profile = resolveEffectiveVerificationProfile({
+      batchSizeOverride: opts.limit,
+    });
+
     if (opts.once) {
-      const res = await processVerificationQueueBatch({ batchSize });
-      Logger.info(res, "Verification queue single batch completed");
+      const res = await processVerificationQueueBatch({
+        batchSize: profile.batchSize,
+        concurrency: profile.concurrency,
+        navDelayMs: profile.navDelayMs,
+      });
+      Logger.info(
+        { mode: profile.mode, concurrency: profile.concurrency, ...res },
+        "Verification queue single batch completed",
+      );
       await CrawlerRunsRepository.flushLogs();
       return;
     }
 
     if (opts.drain) {
+      const session = new VerificationBrowserSession();
       let batchNum = 0;
-      while (true) {
-        batchNum++;
-        const res = await processVerificationQueueBatch({ batchSize });
-        Logger.info({ batchNum, ...res }, "Verification queue drain batch finished");
-        if (res.claimed === 0) break;
-        await new Promise((r) => setTimeout(r, 2000));
+      try {
+        while (true) {
+          batchNum++;
+          const drainProfile = resolveEffectiveVerificationProfile({
+            batchSizeOverride: opts.limit,
+          });
+          const res = await processVerificationQueueBatch({
+            batchSize: drainProfile.batchSize,
+            concurrency: drainProfile.concurrency,
+            navDelayMs: drainProfile.navDelayMs,
+            browserSession: session,
+          });
+          Logger.info(
+            {
+              batchNum,
+              mode: drainProfile.mode,
+              concurrency: drainProfile.concurrency,
+              ...res,
+            },
+            "Verification queue drain batch finished",
+          );
+          if (res.claimed === 0) {
+            const refill = await enqueueStaleCarrosForVerification({
+              staleDays,
+              limit: scanLimit,
+            });
+            if (refill.created + refill.requeued === 0) break;
+            Logger.info(refill, "Verification queue drain refilled");
+          }
+          await new Promise((r) => setTimeout(r, 1000));
+        }
+      } finally {
+        await session.close();
       }
       await CrawlerRunsRepository.flushLogs();
       return;
@@ -103,75 +147,193 @@ async function main(): Promise<void> {
   let shuttingDown = false;
   const handleSignal = (sig: string) => {
     shuttingDown = true;
-    Logger.info({ signal: sig }, "Verification worker shutting down after current batch...");
+    Logger.info(
+      { signal: sig },
+      "Verification worker shutting down after current batch...",
+    );
   };
   process.on("SIGINT", () => handleSignal("SIGINT"));
   process.on("SIGTERM", () => handleSignal("SIGTERM"));
 
   const pollIntervalMs = resolveVerificationPollIntervalMs();
   const scanIntervalMs = resolveVerificationScanIntervalMs();
+  const backlogSleepMs = resolveVerificationBacklogSleepMs();
+  const browserSession = new VerificationBrowserSession();
+  let throttleState = createAdaptiveThrottleState();
   let schemaReady = false;
   let lastScanAt = 0;
+  let lastScanHadItems = false;
+  let lastMode: "day" | "night" | null = null;
 
   Logger.info(
     {
       staleDays,
-      batchSize,
+      scanLimit,
       pollSeconds: Math.round(pollIntervalMs / 1000),
       scanMinutes: Math.round(scanIntervalMs / 60_000),
+      backlogSleepMs,
     },
     "Background verification worker daemon started",
   );
 
-  while (!shuttingDown) {
-    if (!hasPocketBaseCredentials()) {
-      Logger.warn(
-        "Verification worker waiting: configure POCKETBASE_EMAIL/POCKETBASE_PASSWORD or POCKETBASE_TOKEN",
-      );
-      await interruptibleSleep(30_000, () => shuttingDown);
-      continue;
-    }
-
-    try {
-      if (!schemaReady) {
-        await getAdapter().ensureSchema();
-        await CrawlerRunsRepository.init();
-        schemaReady = true;
+  try {
+    while (!shuttingDown) {
+      if (!hasPocketBaseCredentials()) {
+        await browserSession.close();
+        Logger.warn(
+          "Verification worker waiting: configure POCKETBASE_EMAIL/POCKETBASE_PASSWORD or POCKETBASE_TOKEN",
+        );
+        await interruptibleSleep(30_000, () => shuttingDown);
+        continue;
       }
 
-      const nowMs = Date.now();
-      if (lastScanAt === 0 || nowMs - lastScanAt >= scanIntervalMs) {
-        const enq = await enqueueStaleCarrosForVerification({
-          staleDays,
-          limit: 500,
-        });
-        lastScanAt = nowMs;
-        if (enq.created > 0 || enq.requeued > 0) {
-          Logger.info(enq, "Verification worker enqueued stale ads");
+      try {
+        if (!schemaReady) {
+          await getAdapter().ensureSchema();
+          await CrawlerRunsRepository.init();
+          schemaReady = true;
         }
-      }
 
-      const batchRes = await processVerificationQueueBatch({ batchSize });
-      if (batchRes.claimed > 0 || batchRes.reclaimed > 0) {
-        Logger.info(batchRes, "Verification worker processed queue batch");
-      }
-      await CrawlerRunsRepository.flushLogs();
+        const profile = resolveEffectiveVerificationProfile({
+          now: new Date(),
+          throttle: throttleState,
+          batchSizeOverride: opts.limit,
+        });
 
-      if (shuttingDown) break;
-      const sleepMs = batchRes.claimed >= batchSize ? 10_000 : pollIntervalMs;
-      await interruptibleSleep(sleepMs, () => shuttingDown);
-    } catch (err) {
-      Logger.error(
-        { err: err instanceof Error ? err.message : String(err) },
-        "Verification worker iteration failed",
-      );
-      await CrawlerRunsRepository.flushLogs().catch(() => undefined);
-      await interruptibleSleep(30_000, () => shuttingDown);
+        if (profile.cooldownMs > 0) {
+          await browserSession.close();
+          Logger.warn(
+            {
+              cooldownSeconds: Math.round(profile.cooldownMs / 1000),
+              throttleLevel: profile.throttleLevel,
+            },
+            "Verification worker cooling down after anti-bot throttle",
+          );
+          await interruptibleSleep(profile.cooldownMs, () => shuttingDown);
+          continue;
+        }
+
+        if (lastMode !== profile.mode) {
+          Logger.info(
+            {
+              mode: profile.mode,
+              batchSize: profile.batchSize,
+              concurrency: profile.concurrency,
+              navDelayMs: profile.navDelayMs,
+              throttleLevel: profile.throttleLevel,
+            },
+            "Verification worker active runtime profile",
+          );
+          lastMode = profile.mode;
+        }
+
+        const nowMs = Date.now();
+        if (lastScanAt === 0 || nowMs - lastScanAt >= scanIntervalMs) {
+          const enq = await enqueueStaleCarrosForVerification({
+            staleDays,
+            limit: scanLimit,
+          });
+          lastScanAt = Date.now();
+          lastScanHadItems = enq.created + enq.requeued > 0;
+          if (lastScanHadItems) {
+            Logger.info(enq, "Verification worker enqueued stale ads");
+          }
+        }
+
+        const batchRes = await processVerificationQueueBatch({
+          batchSize: profile.batchSize,
+          concurrency: profile.concurrency,
+          navDelayMs: profile.navDelayMs,
+          browserSession,
+        });
+
+        const evalRes = evaluateBatchThrottle(throttleState, batchRes);
+        throttleState = evalRes.nextState;
+
+        if (evalRes.tripped) {
+          await browserSession.close();
+          Logger.warn(
+            {
+              throttleLevel: throttleState.throttleLevel,
+              cooldownSeconds: Math.round(evalRes.cooldownMs / 1000),
+              unknownRatio: Math.round(evalRes.unknownRatio * 100) / 100,
+              retried: batchRes.retried,
+              needsReview: batchRes.needsReview,
+            },
+            "Verification worker tripped anti-bot circuit breaker; slowing down",
+          );
+        } else if (evalRes.recovered) {
+          Logger.info(
+            { throttleLevel: throttleState.throttleLevel },
+            "Verification worker recovered throttle level after clean batches",
+          );
+        }
+
+        if (batchRes.claimed > 0 || batchRes.reclaimed > 0) {
+          Logger.info(
+            {
+              mode: profile.mode,
+              concurrency: profile.concurrency,
+              throttleLevel: throttleState.throttleLevel,
+              ...batchRes,
+            },
+            "Verification worker processed queue batch",
+          );
+        }
+        await CrawlerRunsRepository.flushLogs();
+
+        if (shuttingDown) break;
+
+        if (batchRes.claimed < profile.batchSize) {
+          if (
+            Date.now() - lastScanAt >= 60_000 ||
+            (batchRes.claimed === 0 && lastScanHadItems)
+          ) {
+            const refill = await enqueueStaleCarrosForVerification({
+              staleDays,
+              limit: scanLimit,
+            });
+            lastScanAt = Date.now();
+            lastScanHadItems = refill.created + refill.requeued > 0;
+            if (lastScanHadItems) {
+              Logger.info(
+                refill,
+                "Verification worker refilled queue immediately",
+              );
+              await interruptibleSleep(
+                evalRes.cooldownMs > 0 ? evalRes.cooldownMs : backlogSleepMs,
+                () => shuttingDown,
+              );
+              continue;
+            }
+          }
+
+          await browserSession.close();
+          await interruptibleSleep(
+            evalRes.cooldownMs > 0 ? evalRes.cooldownMs : pollIntervalMs,
+            () => shuttingDown,
+          );
+        } else {
+          await interruptibleSleep(
+            evalRes.cooldownMs > 0 ? evalRes.cooldownMs : backlogSleepMs,
+            () => shuttingDown,
+          );
+        }
+      } catch (err) {
+        await browserSession.close();
+        Logger.error(
+          { err: err instanceof Error ? err.message : String(err) },
+          "Verification worker iteration failed",
+        );
+        await CrawlerRunsRepository.flushLogs().catch(() => undefined);
+        await interruptibleSleep(30_000, () => shuttingDown);
+      }
     }
+  } finally {
+    await browserSession.close();
+    await CrawlerRunsRepository.flushLogs().catch(() => undefined);
+    Logger.info("Verification worker exited cleanly");
   }
-
-  await CrawlerRunsRepository.flushLogs().catch(() => undefined);
-  Logger.info("Verification worker exited cleanly");
 }
 
 main();

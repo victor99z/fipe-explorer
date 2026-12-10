@@ -362,6 +362,7 @@ export async function checkListingUrlWithPuppeteerPage(
   page: Page,
   ref: string,
   timeoutMs = 20000,
+  settleMs = 300,
 ): Promise<ListingAvailabilityResult> {
   if (!ref) return { status: "unknown", reason: "empty_ref", checkedVia: "puppeteer" };
 
@@ -382,13 +383,30 @@ export async function checkListingUrlWithPuppeteerPage(
       };
     }
 
+    const initialFinalUrl = page.url() || ref;
+    if (
+      initialFinalUrl &&
+      !/cdn-cgi\/|challenge|captcha/i.test(initialFinalUrl) &&
+      !matchesPortalListingUrl(initialFinalUrl)
+    ) {
+      return {
+        status: "inactive",
+        reason: "puppeteer_redirected_away",
+        httpStatus: statusCode,
+        finalUrl: initialFinalUrl,
+        checkedVia: "puppeteer",
+      };
+    }
+
     await page
       .waitForFunction(
         () => (document.body?.innerText || "").trim().length > 80,
         { timeout: 5000 },
       )
       .catch(() => undefined);
-    await new Promise((r) => setTimeout(r, 800));
+    if (settleMs > 0) {
+      await new Promise((r) => setTimeout(r, settleMs));
+    }
 
     const challenge = await detectAntiBotChallenge(page);
     const snapshot = await page.evaluate(() => {

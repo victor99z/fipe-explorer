@@ -6,8 +6,13 @@ import { CarrosRepository } from "../../repository/carros-repository";
 import { CrawlerRunsRepository } from "../../repository/crawler-runs-repository";
 import { doesCarMatchAlert } from "../../services/alert-matcher";
 import {
+  createAdaptiveThrottleState,
   enqueueStaleCarrosForVerification,
+  evaluateBatchThrottle,
+  isNightWindow,
   processVerificationQueueBatch,
+  resolveEffectiveVerificationProfile,
+  shouldSkipHttpPrecheck,
 } from "../../services/verification-queue";
 import type { CarAlertRow } from "../db-adapter";
 
@@ -803,5 +808,145 @@ describe("PocketBaseAdapter unit tests (mocked client)", () => {
       "olx-florianopolis",
       "webmotors-florianopolis",
     ]);
+  });
+});
+
+describe("verification-queue throughput profile, night schedule & adaptive throttle", () => {
+  test("isNightWindow evaluates midnight-wrapping and same-day windows at timezone offset", () => {
+    // 22:30 BRT = 01:30Z next day
+    expect(isNightWindow(new Date("2026-12-10T01:30:00.000Z"), 23, 7, -3)).toBe(false);
+    // 23:15 BRT = 02:15Z next day
+    expect(isNightWindow(new Date("2026-12-10T02:15:00.000Z"), 23, 7, -3)).toBe(true);
+    // 03:00 BRT = 06:00Z
+    expect(isNightWindow(new Date("2026-12-10T06:00:00.000Z"), 23, 7, -3)).toBe(true);
+    // 07:00 BRT = 10:00Z (exclusive end)
+    expect(isNightWindow(new Date("2026-12-10T10:00:00.000Z"), 23, 7, -3)).toBe(false);
+
+    // Same-day window 01:00..05:00 BRT
+    expect(isNightWindow(new Date("2026-12-10T03:30:00.000Z"), 1, 5, -3)).toBe(false); // 00:30 BRT
+    expect(isNightWindow(new Date("2026-12-10T05:30:00.000Z"), 1, 5, -3)).toBe(true); // 02:30 BRT
+    expect(isNightWindow(new Date("2026-12-10T08:00:00.000Z"), 1, 5, -3)).toBe(false); // 05:00 BRT
+
+    // Disabled when start === end
+    expect(isNightWindow(new Date("2026-12-10T06:00:00.000Z"), 23, 23, -3)).toBe(false);
+  });
+
+  test("resolveEffectiveVerificationProfile picks day/night defaults and applies throttle reductions", () => {
+    const dayDate = new Date("2026-12-09T18:00:00.000Z"); // 15:00 BRT
+    const nightDate = new Date("2026-12-10T03:00:00.000Z"); // 00:00 BRT
+
+    const dayProfile = resolveEffectiveVerificationProfile({ now: dayDate });
+    expect(dayProfile.mode).toBe("day");
+    expect(dayProfile.batchSize).toBe(30);
+    expect(dayProfile.concurrency).toBe(2);
+    expect(dayProfile.navDelayMs).toBe(900);
+    expect(dayProfile.throttled).toBe(false);
+
+    const nightProfile = resolveEffectiveVerificationProfile({ now: nightDate });
+    expect(nightProfile.mode).toBe("night");
+    expect(nightProfile.batchSize).toBe(60);
+    expect(nightProfile.concurrency).toBe(4);
+    expect(nightProfile.navDelayMs).toBe(450);
+
+    const level1 = resolveEffectiveVerificationProfile({
+      now: nightDate,
+      throttle: {
+        throttleLevel: 1,
+        cleanBatches: 0,
+        cooldownUntilMs: nightDate.getTime() + 45_000,
+      },
+    });
+    expect(level1.throttled).toBe(true);
+    expect(level1.concurrency).toBe(2);
+    expect(level1.navDelayMs).toBe(1500);
+    expect(level1.batchSize).toBe(20);
+    expect(level1.cooldownMs).toBe(45_000);
+
+    const level2 = resolveEffectiveVerificationProfile({
+      now: nightDate,
+      throttle: {
+        throttleLevel: 2,
+        cleanBatches: 0,
+        cooldownUntilMs: nightDate.getTime() + 120_000,
+      },
+    });
+    expect(level2.concurrency).toBe(1);
+    expect(level2.navDelayMs).toBe(2500);
+    expect(level2.batchSize).toBe(15);
+    expect(level2.cooldownMs).toBe(120_000);
+  });
+
+  test("evaluateBatchThrottle trips on >=20% unknown, escalates, and recovers after 3 clean batches", () => {
+    const t0 = 1_700_000_000_000;
+    let state = createAdaptiveThrottleState();
+
+    // Trip level 1 (2/10 unknown = 20%)
+    const trip1 = evaluateBatchThrottle(
+      state,
+      { verifiedActive: 5, deactivated: 3, retried: 2, needsReview: 0 },
+      t0,
+    );
+    expect(trip1.tripped).toBe(true);
+    expect(trip1.cooldownMs).toBe(60_000);
+    expect(trip1.nextState.throttleLevel).toBe(1);
+    expect(trip1.nextState.cooldownUntilMs).toBe(t0 + 60_000);
+    state = trip1.nextState;
+
+    // Escalate to level 2
+    const trip2 = evaluateBatchThrottle(
+      state,
+      { verifiedActive: 4, deactivated: 2, retried: 3, needsReview: 1 },
+      t0 + 65_000,
+    );
+    expect(trip2.tripped).toBe(true);
+    expect(trip2.cooldownMs).toBe(300_000);
+    expect(trip2.nextState.throttleLevel).toBe(2);
+    state = trip2.nextState;
+
+    // 3 consecutive clean batches (<5% unknown) step down 1 level
+    const c1 = evaluateBatchThrottle(
+      state,
+      { verifiedActive: 10, deactivated: 5, retried: 0, needsReview: 0 },
+      t0 + 370_000,
+    );
+    expect(c1.recovered).toBe(false);
+    expect(c1.nextState.throttleLevel).toBe(2);
+    expect(c1.nextState.cleanBatches).toBe(1);
+
+    const c2 = evaluateBatchThrottle(
+      c1.nextState,
+      { verifiedActive: 12, deactivated: 3, retried: 0, needsReview: 0 },
+      t0 + 380_000,
+    );
+    expect(c2.recovered).toBe(false);
+    expect(c2.nextState.cleanBatches).toBe(2);
+
+    const c3 = evaluateBatchThrottle(
+      c2.nextState,
+      { verifiedActive: 11, deactivated: 4, retried: 0, needsReview: 0 },
+      t0 + 390_000,
+    );
+    expect(c3.recovered).toBe(true);
+    expect(c3.nextState.throttleLevel).toBe(1);
+    expect(c3.nextState.cleanBatches).toBe(0);
+  });
+
+  test("shouldSkipHttpPrecheck matches olx.com.br subdomains and respects empty allowlist", () => {
+    expect(
+      shouldSkipHttpPrecheck(
+        "https://sc.olx.com.br/norte-de-santa-catarina/autos-e-pecas/carros-vans-e-utilitarios/hb20-123",
+      ),
+    ).toBe(true);
+    expect(
+      shouldSkipHttpPrecheck(
+        "https://www.webmotors.com.br/comprar/hyundai/hb20/2022/12345",
+      ),
+    ).toBe(false);
+    expect(
+      shouldSkipHttpPrecheck(
+        "https://sc.olx.com.br/d/carros/hb20-123",
+        [],
+      ),
+    ).toBe(false);
   });
 });
