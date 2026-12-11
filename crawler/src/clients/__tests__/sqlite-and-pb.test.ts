@@ -8,6 +8,7 @@ import { doesCarMatchAlert } from "../../services/alert-matcher";
 import {
   createAdaptiveThrottleState,
   enqueueStaleCarrosForVerification,
+  enqueueUnseenCarrosForPriceResync,
   evaluateBatchThrottle,
   isNightWindow,
   processVerificationQueueBatch,
@@ -440,6 +441,7 @@ describe("SqliteAdapter & Repositories integration", () => {
       reclaimed: 0,
       claimed: 3,
       verifiedActive: 1,
+      pricesUpdated: 0,
       deactivated: 1,
       retried: 1,
       needsReview: 0,
@@ -583,6 +585,122 @@ describe("SqliteAdapter & Repositories integration", () => {
     expect((await CarrosRepository.getVerificationQueueItemByRef(refreshedCar.ref))?.lastReason).toBe(
       "refreshed_by_crawler",
     );
+  });
+
+  test("syncs price drop, FIPE diff, history, alerts, and resyncs unseen cars during queue verification", async () => {
+    const db = adapter.getDatabase();
+    const now = new Date("2026-12-10T22:00:00.000Z");
+    const tenDaysAgo = new Date(now.getTime() - 10 * 86_400_000).toISOString();
+
+    const polo = await CarrosRepository.create({
+      ref: "https://sc.olx.com.br/norte-de-santa-catarina/autos-e-pecas/carros-vans-e-utilitarios/vw-polo-comfortline-998811",
+      text_description: "Volkswagen Polo Comfortline TSI 1.0 Flex 12V Aut. 2024",
+      id_listing: "listing-olx-carros",
+      features: {
+        price: 86990,
+        year: 2024,
+        mileage_km: 55000,
+        brand: "VW - VolksWagen",
+        model: "Polo",
+        version: "Comfortline 1.0 TSI Aut.",
+        fipe_price: 85661,
+        fipe_diff_pct: 1.6,
+        city: "Joinville",
+      },
+    });
+    expect(polo.skipped).toBe(false);
+
+    // Simulate an unseen car that was already verified today without updating its price
+    db.prepare(
+      "UPDATE carros_temp SET first_seen_at = ?, last_seen_at = ?, last_verified_at = ? WHERE id = ?",
+    ).run(tenDaysAgo, tenDaysAgo, now.toISOString(), polo.id);
+
+    // Add a matching price-drop alert
+    db.prepare(
+      `INSERT INTO car_alerts (
+        id, user_id, name, active, search_query, brand, model, version, fipe_code,
+        city, portal, motorizacao, transmission, fuel, min_year, max_year, min_price,
+        max_price, max_km, only_below_fipe, min_fipe_discount_pct,
+        notify_on_new, notify_on_price_drop
+      ) VALUES (?, ?, ?, 1, '', '', 'Polo', '', '', 'Joinville', '', '', '', '', 2020, 2026, 0, 85000, 80000, 1, 2, 0, 1)`,
+    ).run("alert-polo-drop", "user-1", "Polo abaixo FIPE");
+
+    const resync = await enqueueUnseenCarrosForPriceResync({
+      seenDays: 3,
+      limit: 50,
+      now,
+    });
+    expect(resync.created).toBe(1);
+
+    const resyncedItem = await CarrosRepository.getVerificationQueueItemByRef(polo.ref);
+    expect(resyncedItem?.status).toBe("pending");
+
+    const batch = await processVerificationQueueBatch({
+      batchSize: 10,
+      now: new Date(now.getTime() + 1000),
+      verifyBatchFn: async () =>
+        new Map([
+          [
+            polo.ref,
+            {
+              status: "active",
+              reason: "puppeteer_live",
+              snapshot: {
+                price: 81500,
+                mileageKm: 55526,
+                publishedAt: "2026-11-24T13:15:00.000Z",
+                priceSource: "adview_state",
+              },
+            },
+          ],
+        ]),
+    });
+
+    expect(batch.verifiedActive).toBe(1);
+    expect(batch.pricesUpdated).toBe(1);
+    expect(batch.skipped).toBe(0);
+
+    const updatedPolo = await CarrosRepository.getById(polo.id);
+    expect(updatedPolo?.price).toBe(81500);
+    expect(updatedPolo?.mileageKm).toBe(55526);
+    expect(updatedPolo?.fipeDiffPct).toBe(-4.9);
+    expect(updatedPolo?.initialPrice).toBe(86990);
+    expect(updatedPolo?.lowestPrice).toBe(81500);
+    expect(updatedPolo?.highestPrice).toBe(86990);
+    expect(updatedPolo?.priceChangesCount).toBe(1);
+    expect(updatedPolo?.lastPriceChangeAt?.toISOString()).toBe(
+      new Date(now.getTime() + 1000).toISOString(),
+    );
+    expect(updatedPolo?.publishedAt?.toISOString()).toBe(
+      "2026-11-24T13:15:00.000Z",
+    );
+
+    const updatedFeatures = JSON.parse(updatedPolo?.features || "{}") as Record<
+      string,
+      unknown
+    >;
+    expect(updatedFeatures.price).toBe(81500);
+    expect(updatedFeatures.fipe_diff_pct).toBe(-4.9);
+    expect(updatedFeatures.mileage_km).toBe(55526);
+
+    const history = await CarrosRepository.getHistoryByRef(polo.ref);
+    const priceEvent = history.find((h) => h.eventType === "price_change");
+    expect(priceEvent?.price).toBe(81500);
+    expect(priceEvent?.previousPrice).toBe(86990);
+    expect(priceEvent?.priceDelta).toBe(-5490);
+    expect(priceEvent?.fipeDiffPct).toBe(-4.9);
+
+    const notifs = db
+      .prepare("SELECT * FROM car_alert_notifications WHERE carro_id = ?")
+      .all(polo.id) as Array<Record<string, unknown>>;
+    expect(notifs).toHaveLength(1);
+    expect(notifs[0]?.trigger_type).toBe("price_drop");
+    expect(notifs[0]?.price).toBe(81500);
+    expect(notifs[0]?.previous_price).toBe(86990);
+
+    const queueAfter = await CarrosRepository.getVerificationQueueItemByRef(polo.ref);
+    expect(queueAfter?.status).toBe("verified_active");
+    expect(queueAfter?.price).toBe(81500);
   });
 });
 
@@ -808,6 +926,96 @@ describe("PocketBaseAdapter unit tests (mocked client)", () => {
       "olx-florianopolis",
       "webmotors-florianopolis",
     ]);
+  });
+
+  test("patchCarro sends price/FIPE sync fields and getActiveCarrosPastHardTtl paginates across pages", async () => {
+    const patchCalls: Array<{ id: string; body: Record<string, unknown> }> = [];
+    const seenIso = "2026-11-24T12:00:00.000Z";
+
+    const mockClient = {
+      autoCancellation: () => {},
+      authStore: { isValid: true, token: "tok", clear: () => {}, save: () => {} },
+      filter: (expr: string) => expr,
+      collection: () => ({
+        update: async (id: string, body: Record<string, unknown>) => {
+          patchCalls.push({ id, body });
+          return { id, ...body };
+        },
+        getList: async (page: number) => {
+          if (page === 1) {
+            return {
+              totalPages: 2,
+              items: [
+                {
+                  id: "c1",
+                  ref: "https://sc.olx.com.br/d/carros/p1",
+                  last_seen_at: seenIso,
+                  listing_status: "active",
+                  is_hidden: false,
+                },
+              ],
+            };
+          }
+          if (page === 2) {
+            return {
+              totalPages: 2,
+              items: [
+                {
+                  id: "c2",
+                  ref: "https://sc.olx.com.br/d/carros/p2",
+                  last_seen_at: seenIso,
+                  listing_status: "active",
+                  is_hidden: false,
+                },
+              ],
+            };
+          }
+          return { totalPages: 2, items: [] };
+        },
+      }),
+    };
+
+    const pbAdapter = new PocketBaseAdapter({
+      url: "http://127.0.0.1:8090",
+      client: mockClient as never,
+      uploadImages: false,
+    });
+
+    const now = new Date("2026-12-10T22:00:00.000Z");
+    const pub = new Date("2026-11-24T13:15:00.000Z");
+    await pbAdapter.patchCarro("c1", {
+      price: 81500,
+      mileageKm: 55526,
+      fipeDiffPct: -4.9,
+      initialPrice: 86990,
+      lowestPrice: 81500,
+      highestPrice: 86990,
+      priceChangesCount: 1,
+      lastPriceChangeAt: now,
+      publishedAt: pub,
+      lastVerifiedAt: now,
+      updated: now,
+    });
+
+    expect(patchCalls).toHaveLength(1);
+    expect(patchCalls[0]?.body).toEqual({
+      price: 81500,
+      mileage_km: 55526,
+      fipe_diff_pct: -4.9,
+      initial_price: 86990,
+      lowest_price: 81500,
+      highest_price: 86990,
+      price_changes_count: 1,
+      last_price_change_at: now.toISOString(),
+      published_at: pub.toISOString(),
+      last_verified_at: now.toISOString(),
+    });
+
+    const rows = await pbAdapter.getActiveCarrosPastHardTtl(
+      new Date("2026-12-07T00:00:00.000Z"),
+      600,
+    );
+    expect(rows.map((r) => r.id)).toEqual(["c1", "c2"]);
   });
 });
 

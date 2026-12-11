@@ -1,10 +1,19 @@
 import type { Page } from "puppeteer";
 import { user_agent } from "../config/puppeteer_conf";
-import { detectAntiBotChallenge } from "../pages/extractors";
+import { detectAntiBotChallenge, flattenJsonLdBlocks } from "../pages/extractors";
 import { isValidOlxCarUrl } from "../pages/olx-carros";
 import { isValidWebmotorsCarUrl } from "../pages/webmotors-carros";
+import { parsePublishedDate } from "../utils/date";
+import { parseCurrencyToNumber, parseMileageToKm } from "../utils/number";
 
 export type ListingAvailabilityStatus = "active" | "inactive" | "unknown";
+
+export interface ListingLiveSnapshot {
+  price?: number;
+  mileageKm?: number;
+  publishedAt?: string;
+  priceSource?: string;
+}
 
 export interface ListingAvailabilityResult {
   status: ListingAvailabilityStatus;
@@ -13,6 +22,7 @@ export interface ListingAvailabilityResult {
   pageTitle?: string;
   finalUrl?: string;
   checkedVia?: "http" | "puppeteer";
+  snapshot?: ListingLiveSnapshot;
 }
 
 export interface ListingPageClassificationInput {
@@ -24,6 +34,9 @@ export interface ListingPageClassificationInput {
   bodyText?: string;
   html?: string;
   nextData?: Record<string, unknown> | null;
+  adViewState?: Record<string, unknown> | null;
+  jsonLdBlocks?: unknown[];
+  domPriceText?: string | null;
   antiBotReason?: string | null;
   checkedVia: "http" | "puppeteer";
 }
@@ -154,6 +167,412 @@ function inspectNextData(
   return null;
 }
 
+const MIN_SYNCED_CAR_PRICE = 3000;
+const MAX_SYNCED_CAR_PRICE = 5_000_000;
+const MAX_SYNCED_MILEAGE_KM = 1_500_000;
+const JSON_LD_VEHICLE_TYPES = new Set(["Car", "Vehicle", "Product", "Offer"]);
+
+function isRecord(val: unknown): val is Record<string, unknown> {
+  return Boolean(val) && typeof val === "object" && !Array.isArray(val);
+}
+
+function sanitizeSyncedPrice(raw: unknown): number | undefined {
+  if (typeof raw !== "number" && typeof raw !== "string") return undefined;
+  const parsed = parseCurrencyToNumber(raw);
+  if (!Number.isFinite(parsed)) return undefined;
+  const rounded = Math.round(parsed);
+  if (rounded < MIN_SYNCED_CAR_PRICE || rounded > MAX_SYNCED_CAR_PRICE) {
+    return undefined;
+  }
+  return rounded;
+}
+
+function sanitizeSyncedMileage(raw: unknown): number | undefined {
+  if (typeof raw !== "number" && typeof raw !== "string") return undefined;
+  const parsed = parseMileageToKm(raw);
+  if (parsed === undefined || !Number.isFinite(parsed)) return undefined;
+  if (parsed <= 0 || parsed > MAX_SYNCED_MILEAGE_KM) return undefined;
+  return parsed;
+}
+
+function sanitizeSyncedPublishedAt(raw: unknown): string | undefined {
+  const iso = parsePublishedDate(raw);
+  if (!iso) return undefined;
+  const year = new Date(iso).getUTCFullYear();
+  if (!Number.isFinite(year) || year < 2010 || year > 2040) return undefined;
+  return iso;
+}
+
+function readPropertyFromArray(
+  props: unknown,
+  names: string[],
+): string | number | undefined {
+  if (!Array.isArray(props)) return undefined;
+  const targets = new Set(names.map((n) => n.toLowerCase()));
+  for (const prop of props) {
+    if (!isRecord(prop)) continue;
+    const key = String(prop.name ?? "").toLowerCase();
+    if (!targets.has(key)) continue;
+    const val = prop.value;
+    if (typeof val === "number" || typeof val === "string") {
+      return val;
+    }
+  }
+  return undefined;
+}
+
+function extractScriptJsonByIdFromHtml(
+  html: string | undefined,
+  scriptId: string,
+): Record<string, unknown> | null {
+  if (!html) return null;
+  const escapedId = scriptId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(
+    `<script[^>]*\\bid\\s*=\\s*["']${escapedId}["'][^>]*>([\\s\\S]*?)<\\/script>`,
+    "i",
+  );
+  const match = html.match(re);
+  if (!match?.[1]) return null;
+  try {
+    const parsed = JSON.parse(match[1].trim());
+    return isRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function extractJsonLdBlocksFromHtml(html: string | undefined): unknown[] {
+  if (!html) return [];
+  const re =
+    /<script[^>]*\btype\s*=\s*["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
+  const blocks: unknown[] = [];
+  for (const match of html.matchAll(re)) {
+    const raw = match[1]?.trim();
+    if (!raw) continue;
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") {
+        blocks.push(parsed);
+      }
+    } catch {
+      // Ignore malformed JSON-LD script blocks
+    }
+  }
+  return blocks;
+}
+
+function extractAdFromAdViewState(
+  state: Record<string, unknown> | null | undefined,
+): Record<string, unknown> | null {
+  if (!isRecord(state)) return null;
+
+  if (Array.isArray(state.queries)) {
+    let fallbackData: Record<string, unknown> | null = null;
+    for (const q of state.queries) {
+      if (!isRecord(q)) continue;
+      const queryKey = q.queryKey;
+      const qState = isRecord(q.state) ? q.state : null;
+      const rawData = qState?.data;
+      if (!isRecord(rawData)) continue;
+      const candidate = isRecord(rawData.ad) ? rawData.ad : rawData;
+
+      const isPrimaryAdQuery =
+        (Array.isArray(queryKey) && String(queryKey[0] ?? "").toLowerCase() === "ad") ||
+        (typeof queryKey === "string" && queryKey.toLowerCase().includes("ad"));
+
+      if (isPrimaryAdQuery) {
+        return candidate;
+      }
+
+      if (
+        !fallbackData &&
+        (candidate.priceValue !== undefined ||
+          candidate.price !== undefined ||
+          candidate.listId !== undefined ||
+          candidate.adId !== undefined)
+      ) {
+        fallbackData = candidate;
+      }
+    }
+    if (fallbackData) return fallbackData;
+  }
+
+  if (isRecord(state.ad)) return state.ad;
+  if (
+    state.priceValue !== undefined ||
+    state.price !== undefined ||
+    state.listId !== undefined ||
+    state.adId !== undefined ||
+    typeof state.status === "string"
+  ) {
+    return state;
+  }
+  return null;
+}
+
+function inspectAdViewState(
+  adViewState: Record<string, unknown> | null | undefined,
+): "adview_inactive" | null {
+  const adObj = extractAdFromAdViewState(adViewState);
+  if (!adObj) return null;
+  const rawStatus = typeof adObj.status === "string" ? adObj.status : undefined;
+  if (rawStatus && INACTIVE_NEXT_STATUSES.has(rawStatus.trim().toLowerCase())) {
+    return "adview_inactive";
+  }
+  return null;
+}
+
+function extractNextDataCandidates(
+  nextData: Record<string, unknown> | null | undefined,
+): Record<string, unknown>[] {
+  if (!isRecord(nextData)) return [];
+  const props = isRecord(nextData.props) ? nextData.props : null;
+  const pageProps = isRecord(props?.pageProps) ? props.pageProps : null;
+  if (!pageProps) return [];
+
+  const keys = ["ad", "listing", "info", "vehicle", "advertisement", "car"];
+  const candidates: Record<string, unknown>[] = [];
+  for (const k of keys) {
+    const val = pageProps[k];
+    if (isRecord(val)) candidates.push(val);
+  }
+  return candidates;
+}
+
+function readOfferPrice(offer: Record<string, unknown>): number | undefined {
+  const priceSpec = isRecord(offer.priceSpecification) ? offer.priceSpecification : null;
+  return sanitizeSyncedPrice(priceSpec?.price ?? offer.price);
+}
+
+function extractDetailFromJsonLd(blocks: unknown[]): {
+  price?: number;
+  mileageKm?: number;
+  publishedAt?: string;
+} {
+  let price: number | undefined;
+  let mileageKm: number | undefined;
+  let publishedAt: string | undefined;
+
+  for (const node of flattenJsonLdBlocks(blocks)) {
+    const rawType = node["@type"];
+    const types = (Array.isArray(rawType) ? rawType : [rawType]).filter(
+      (t): t is string => typeof t === "string",
+    );
+    if (types.includes("ItemList")) {
+      continue;
+    }
+
+    if (node.makesOffer) {
+      const offerList = Array.isArray(node.makesOffer)
+        ? node.makesOffer
+        : [node.makesOffer];
+      for (const rawOffer of offerList) {
+        if (!isRecord(rawOffer)) continue;
+        if (price === undefined) {
+          price = readOfferPrice(rawOffer);
+        }
+        const itemOffered = isRecord(rawOffer.itemOffered)
+          ? rawOffer.itemOffered
+          : null;
+        if (mileageKm === undefined && itemOffered) {
+          const odo = isRecord(itemOffered.mileageFromOdometer)
+            ? itemOffered.mileageFromOdometer.value
+            : itemOffered.mileageFromOdometer;
+          mileageKm = sanitizeSyncedMileage(odo);
+        }
+        if (publishedAt === undefined) {
+          publishedAt = sanitizeSyncedPublishedAt(
+            itemOffered?.datePosted ??
+              itemOffered?.datePublished ??
+              itemOffered?.dateCreated ??
+              rawOffer.availabilityStarts ??
+              rawOffer.validFrom ??
+              node.datePosted,
+          );
+        }
+      }
+    }
+
+    if (!types.some((t) => JSON_LD_VEHICLE_TYPES.has(t))) {
+      continue;
+    }
+
+    const offerEntries = Array.isArray(node.offers)
+      ? node.offers
+      : isRecord(node.offers)
+        ? [node.offers]
+        : [];
+    const firstOffer = offerEntries.find(isRecord);
+
+    if (price === undefined) {
+      price =
+        (firstOffer ? readOfferPrice(firstOffer) : undefined) ??
+        (isRecord(node.priceSpecification)
+          ? sanitizeSyncedPrice(node.priceSpecification.price)
+          : undefined) ??
+        sanitizeSyncedPrice(node.price);
+    }
+
+    if (mileageKm === undefined) {
+      const odo = isRecord(node.mileageFromOdometer)
+        ? node.mileageFromOdometer.value
+        : node.mileageFromOdometer;
+      mileageKm = sanitizeSyncedMileage(odo);
+    }
+
+    if (publishedAt === undefined) {
+      publishedAt = sanitizeSyncedPublishedAt(
+        node.datePosted ??
+          node.datePublished ??
+          node.dateCreated ??
+          firstOffer?.availabilityStarts ??
+          firstOffer?.validFrom,
+      );
+    }
+  }
+
+  return { price, mileageKm, publishedAt };
+}
+
+export function extractListingLiveSnapshot(
+  input: Pick<
+    ListingPageClassificationInput,
+    "html" | "nextData" | "adViewState" | "jsonLdBlocks" | "domPriceText"
+  >,
+): ListingLiveSnapshot | undefined {
+  let price: number | undefined;
+  let mileageKm: number | undefined;
+  let publishedAt: string | undefined;
+  let priceSource: string | undefined;
+
+  // 1. OLX __ADVIEW_STATE__
+  const adViewState =
+    input.adViewState !== undefined
+      ? input.adViewState
+      : extractScriptJsonByIdFromHtml(input.html, "__ADVIEW_STATE__");
+  const adViewObj = extractAdFromAdViewState(adViewState);
+  if (adViewObj) {
+    const p = sanitizeSyncedPrice(adViewObj.priceValue ?? adViewObj.price);
+    if (p !== undefined) {
+      price = p;
+      priceSource = "adview_state";
+    }
+    const km = sanitizeSyncedMileage(
+      readPropertyFromArray(adViewObj.properties, ["mileage"]) ?? adViewObj.mileage,
+    );
+    if (km !== undefined) mileageKm = km;
+
+    const pub = sanitizeSyncedPublishedAt(
+      adViewObj.origListTime ??
+        adViewObj.originalDate ??
+        adViewObj.listTime ??
+        adViewObj.date ??
+        readPropertyFromArray(adViewObj.properties, ["date", "list_time"]),
+    );
+    if (pub !== undefined) publishedAt = pub;
+  }
+
+  // 2. __NEXT_DATA__ (Webmotors info/vehicle/listing or legacy OLX)
+  const nextData =
+    input.nextData !== undefined
+      ? input.nextData
+      : extractScriptJsonByIdFromHtml(input.html, "__NEXT_DATA__");
+  for (const candidate of extractNextDataCandidates(nextData)) {
+    if (price === undefined) {
+      const pricesObj = isRecord(candidate.Prices)
+        ? candidate.Prices
+        : isRecord(candidate.prices)
+          ? candidate.prices
+          : null;
+      const p = sanitizeSyncedPrice(
+        candidate.priceValue ??
+          pricesObj?.Price ??
+          pricesObj?.price ??
+          candidate.Price ??
+          candidate.price,
+      );
+      if (p !== undefined) {
+        price = p;
+        priceSource = "next_data";
+      }
+    }
+
+    if (mileageKm === undefined) {
+      const specObj = isRecord(candidate.Specification)
+        ? candidate.Specification
+        : isRecord(candidate.specification)
+          ? candidate.specification
+          : null;
+      const km = sanitizeSyncedMileage(
+        readPropertyFromArray(candidate.properties, ["mileage"]) ??
+          specObj?.Odometer ??
+          specObj?.odometer ??
+          candidate.Odometer ??
+          candidate.odometer ??
+          candidate.mileage,
+      );
+      if (km !== undefined) mileageKm = km;
+    }
+
+    if (publishedAt === undefined) {
+      const pub = sanitizeSyncedPublishedAt(
+        candidate.origListTime ??
+          candidate.originalDate ??
+          candidate.listTime ??
+          candidate.PublicationDate ??
+          candidate.publicationDate ??
+          candidate.datePosted ??
+          candidate.createdAt ??
+          readPropertyFromArray(candidate.properties, ["date", "list_time"]),
+      );
+      if (pub !== undefined) publishedAt = pub;
+    }
+  }
+
+  // 3. JSON-LD (excluding ItemList recommendation widgets)
+  const jsonLdBlocks =
+    input.jsonLdBlocks !== undefined
+      ? input.jsonLdBlocks
+      : extractJsonLdBlocksFromHtml(input.html);
+  if (jsonLdBlocks.length > 0 && (price === undefined || mileageKm === undefined || publishedAt === undefined)) {
+    const ld = extractDetailFromJsonLd(jsonLdBlocks);
+    if (price === undefined && ld.price !== undefined) {
+      price = ld.price;
+      priceSource = "json_ld";
+    }
+    if (mileageKm === undefined && ld.mileageKm !== undefined) {
+      mileageKm = ld.mileageKm;
+    }
+    if (publishedAt === undefined && ld.publishedAt !== undefined) {
+      publishedAt = ld.publishedAt;
+    }
+  }
+
+  // 4. Scoped DOM price box fallback (never accept installments or old/strike prices)
+  if (
+    price === undefined &&
+    input.domPriceText &&
+    !/\d+\s*x\b|parcela|entrada|m[eê]s/i.test(input.domPriceText)
+  ) {
+    const p = sanitizeSyncedPrice(input.domPriceText);
+    if (p !== undefined) {
+      price = p;
+      priceSource = "dom_price_box";
+    }
+  }
+
+  if (price === undefined && mileageKm === undefined && publishedAt === undefined) {
+    return undefined;
+  }
+
+  return {
+    ...(price !== undefined ? { price } : {}),
+    ...(mileageKm !== undefined ? { mileageKm } : {}),
+    ...(publishedAt !== undefined ? { publishedAt } : {}),
+    ...(priceSource ? { priceSource } : {}),
+  };
+}
+
 function matchesAnyPattern(patterns: RegExp[], candidates: Array<string | undefined>): boolean {
   for (const text of candidates) {
     if (!text) continue;
@@ -167,7 +586,7 @@ function matchesAnyPattern(patterns: RegExp[], candidates: Array<string | undefi
 /**
  * Classifies a fetched or rendered portal listing page using strict precedence:
  * HTTP 404/410 -> anti-bot challenges -> temporary HTTP errors -> off-listing redirect
- * -> Next.js error/inactive state -> unavailable markers -> empty body -> active.
+ * -> Next.js / AdView error/inactive state -> unavailable markers -> empty body -> active.
  */
 export function classifyListingPageContent(
   input: ListingPageClassificationInput,
@@ -241,11 +660,28 @@ export function classifyListingPageContent(
     };
   }
 
-  const nextReason = inspectNextData(input.nextData);
+  const nextData =
+    input.nextData !== undefined
+      ? input.nextData
+      : extractScriptJsonByIdFromHtml(input.html, "__NEXT_DATA__");
+  const nextReason = inspectNextData(nextData);
   if (nextReason) {
     return {
       status: "inactive",
       reason: `${prefix}${nextReason}`,
+      ...baseMeta,
+    };
+  }
+
+  const adViewState =
+    input.adViewState !== undefined
+      ? input.adViewState
+      : extractScriptJsonByIdFromHtml(input.html, "__ADVIEW_STATE__");
+  const adViewReason = inspectAdViewState(adViewState);
+  if (adViewReason) {
+    return {
+      status: "inactive",
+      reason: `${prefix}${adViewReason}`,
       ...baseMeta,
     };
   }
@@ -275,10 +711,19 @@ export function classifyListingPageContent(
     };
   }
 
+  const snapshot = extractListingLiveSnapshot({
+    html: input.html,
+    nextData,
+    adViewState,
+    jsonLdBlocks: input.jsonLdBlocks,
+    domPriceText: input.domPriceText,
+  });
+
   return {
     status: "active",
     reason: input.checkedVia === "puppeteer" ? "puppeteer_live" : "http_200_live",
     ...baseMeta,
+    ...(snapshot ? { snapshot } : {}),
   };
 }
 
@@ -332,6 +777,7 @@ export async function checkListingUrlAvailabilityDetailed(
     return {
       status: classified.status,
       reason: classified.reason,
+      ...(classified.snapshot ? { snapshot: classified.snapshot } : {}),
     };
   } catch {
     return { status: "unknown", reason: "network_error" };
@@ -409,26 +855,116 @@ export async function checkListingUrlWithPuppeteerPage(
     }
 
     const challenge = await detectAntiBotChallenge(page);
-    const snapshot = await page.evaluate(() => {
+    const pageSnapshot = await page.evaluate(() => {
       const title = (document.title || "").trim();
       const headings = Array.from(document.querySelectorAll("h1, h2"))
         .map((el) => el.textContent?.trim() ?? "")
         .filter(Boolean)
         .join(" | ");
       const bodyText = (document.body?.innerText || "").slice(0, 16000);
-      let nextData: Record<string, unknown> | null = null;
-      const nextEl = document.querySelector("#__NEXT_DATA__");
-      if (nextEl?.textContent) {
+
+      const parseJsonScript = (selector: string): Record<string, unknown> | null => {
+        const el = document.querySelector(selector);
+        if (!el?.textContent) return null;
         try {
-          const parsed = JSON.parse(nextEl.textContent);
-          if (parsed && typeof parsed === "object") {
-            nextData = parsed as Record<string, unknown>;
-          }
+          const parsed = JSON.parse(el.textContent);
+          return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+            ? (parsed as Record<string, unknown>)
+            : null;
         } catch {
-          nextData = null;
+          return null;
+        }
+      };
+
+      const nextData = parseJsonScript("#__NEXT_DATA__");
+      const adViewState = parseJsonScript("#__ADVIEW_STATE__");
+      const jsonLdBlocks = Array.from(
+        document.querySelectorAll('script[type="application/ld+json"]'),
+      )
+        .map((el) => {
+          try {
+            return JSON.parse(el.textContent || "");
+          } catch {
+            return null;
+          }
+        })
+        .filter((item): item is Record<string, unknown> =>
+          Boolean(item && typeof item === "object"),
+        );
+
+      const isStrikeOrOldPrice = (el: Element): boolean => {
+        if (el.closest('del, s, [class*="old-price"], [class*="old_price"]')) {
+          return true;
+        }
+        try {
+          const deco = window.getComputedStyle(el).textDecorationLine || "";
+          if (deco.includes("line-through")) return true;
+        } catch {
+          // Ignore style inspection errors
+        }
+        return false;
+      };
+
+      let domPriceText: string | null = null;
+      const olxBox = document.querySelector(
+        '#price-box-container, [class*="advc-price-box"]',
+      );
+      if (olxBox) {
+        const primaryEls = Array.from(
+          olxBox.querySelectorAll('.typo-title-large, [data-testid="ad-price"]'),
+        );
+        for (const el of primaryEls) {
+          if (isStrikeOrOldPrice(el)) continue;
+          const txt = (el.textContent || "").replace(/\u00a0/g, " ").trim();
+          if (/^R\$\s*[\d.]+(?:,\d{2})?$/.test(txt)) {
+            domPriceText = txt;
+            break;
+          }
+        }
+        if (!domPriceText) {
+          const leafEls = Array.from(olxBox.querySelectorAll("h2, h3, span"));
+          for (const el of leafEls) {
+            if (el.children.length > 0 || isStrikeOrOldPrice(el)) continue;
+            const txt = (el.textContent || "").replace(/\u00a0/g, " ").trim();
+            if (/^R\$\s*[\d.]+(?:,\d{2})?$/.test(txt)) {
+              domPriceText = txt;
+              break;
+            }
+          }
         }
       }
-      return { title, headings, bodyText, nextData };
+
+      if (!domPriceText) {
+        const wmSelectors = [
+          "#vehicleSendProposalPrice",
+          '[data-testid="vehicle-price"]',
+          '[data-testid="price-value"]',
+          '[class*="VehicleDetails__price"]',
+          '[class*="Price__value"]',
+        ];
+        for (const sel of wmSelectors) {
+          const els = Array.from(document.querySelectorAll(sel));
+          for (const el of els) {
+            if (isStrikeOrOldPrice(el)) continue;
+            const txt = (el.textContent || "").replace(/\u00a0/g, " ").trim();
+            if (/R\$\s*[\d.]+(?:,\d{2})?/.test(txt) && !/\d+\s*x\b/i.test(txt)) {
+              domPriceText = txt;
+              break;
+            }
+          }
+          if (domPriceText) break;
+        }
+      }
+
+      return {
+        title,
+        headings,
+        bodyText,
+        nextData,
+        adViewState,
+        jsonLdBlocks,
+        domPriceText,
+      };
     });
     const html = await page.content();
 
@@ -436,11 +972,14 @@ export async function checkListingUrlWithPuppeteerPage(
       url: ref,
       finalUrl: page.url() || ref,
       httpStatus: statusCode,
-      title: snapshot.title,
-      headings: snapshot.headings,
-      bodyText: snapshot.bodyText,
+      title: pageSnapshot.title,
+      headings: pageSnapshot.headings,
+      bodyText: pageSnapshot.bodyText,
       html,
-      nextData: snapshot.nextData,
+      nextData: pageSnapshot.nextData,
+      adViewState: pageSnapshot.adViewState,
+      jsonLdBlocks: pageSnapshot.jsonLdBlocks,
+      domPriceText: pageSnapshot.domPriceText,
       antiBotReason: challenge,
       checkedVia: "puppeteer",
     });

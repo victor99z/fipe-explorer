@@ -219,6 +219,15 @@ export interface CarroFipePatch {
 export interface CarroPatch {
   textDescription?: string | null;
   features?: string | null;
+  price?: number;
+  mileageKm?: number;
+  fipeDiffPct?: number;
+  initialPrice?: number;
+  lowestPrice?: number;
+  highestPrice?: number;
+  priceChangesCount?: number;
+  lastPriceChangeAt?: Date | null;
+  publishedAt?: Date | null;
   isFavorite?: boolean;
   isHidden?: boolean;
   notes?: string;

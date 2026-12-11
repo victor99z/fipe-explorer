@@ -1274,6 +1274,42 @@ export class SqliteAdapter implements DbAdapter {
       sets.push("features = ?");
       params.push(data.features);
     }
+    if (data.price !== undefined) {
+      sets.push("price = ?");
+      params.push(data.price);
+    }
+    if (data.mileageKm !== undefined) {
+      sets.push("mileage_km = ?");
+      params.push(data.mileageKm);
+    }
+    if (data.fipeDiffPct !== undefined) {
+      sets.push("fipe_diff_pct = ?");
+      params.push(data.fipeDiffPct);
+    }
+    if (data.initialPrice !== undefined) {
+      sets.push("initial_price = ?");
+      params.push(data.initialPrice);
+    }
+    if (data.lowestPrice !== undefined) {
+      sets.push("lowest_price = ?");
+      params.push(data.lowestPrice);
+    }
+    if (data.highestPrice !== undefined) {
+      sets.push("highest_price = ?");
+      params.push(data.highestPrice);
+    }
+    if (data.priceChangesCount !== undefined) {
+      sets.push("price_changes_count = ?");
+      params.push(data.priceChangesCount);
+    }
+    if (data.lastPriceChangeAt !== undefined) {
+      sets.push("last_price_change_at = ?");
+      params.push(data.lastPriceChangeAt ? data.lastPriceChangeAt.toISOString() : null);
+    }
+    if (data.publishedAt !== undefined) {
+      sets.push("published_at = ?");
+      params.push(data.publishedAt ? data.publishedAt.toISOString() : null);
+    }
     if (data.isFavorite !== undefined) {
       sets.push("is_favorite = ?");
       params.push(data.isFavorite ? 1 : 0);

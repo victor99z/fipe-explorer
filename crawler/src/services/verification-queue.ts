@@ -602,29 +602,21 @@ export async function verifyRefsDirectly(
   return results;
 }
 
-export async function enqueueStaleCarrosForVerification(opts?: {
-  staleDays?: number;
-  limit?: number;
-  maxAttempts?: number;
-  now?: Date;
-}): Promise<{
+async function enqueueCarroRowsForVerification(
+  rows: CarroRow[],
+  maxAttempts: number,
+  now: Date,
+): Promise<{
   scanned: number;
   created: number;
   requeued: number;
   skipped: number;
 }> {
-  const now = opts?.now ?? new Date();
-  const staleDays = opts?.staleDays ?? resolveVerificationStaleDays();
-  const limit = opts?.limit ?? resolveVerificationScanLimit();
-  const maxAttempts = opts?.maxAttempts ?? resolveVerificationMaxAttempts();
-  const cutoff = new Date(now.getTime() - staleDays * 86_400_000);
-
-  const staleCars = await CarrosRepository.getActiveStaleSince(cutoff, limit);
   let created = 0;
   let requeued = 0;
   let skipped = 0;
 
-  await runBounded(staleCars, 6, async (car) => {
+  await runBounded(rows, 6, async (car) => {
     const title =
       car.textDescription?.trim() ||
       [car.brand, car.model, car.version, car.year ? String(car.year) : ""]
@@ -655,11 +647,57 @@ export async function enqueueStaleCarrosForVerification(opts?: {
   });
 
   return {
-    scanned: staleCars.length,
+    scanned: rows.length,
     created,
     requeued,
     skipped,
   };
+}
+
+export async function enqueueStaleCarrosForVerification(opts?: {
+  staleDays?: number;
+  limit?: number;
+  maxAttempts?: number;
+  now?: Date;
+}): Promise<{
+  scanned: number;
+  created: number;
+  requeued: number;
+  skipped: number;
+}> {
+  const now = opts?.now ?? new Date();
+  const staleDays = opts?.staleDays ?? resolveVerificationStaleDays();
+  const limit = opts?.limit ?? resolveVerificationScanLimit();
+  const maxAttempts = opts?.maxAttempts ?? resolveVerificationMaxAttempts();
+  const cutoff = new Date(now.getTime() - staleDays * 86_400_000);
+
+  const staleCars = await CarrosRepository.getActiveStaleSince(cutoff, limit);
+  return enqueueCarroRowsForVerification(staleCars, maxAttempts, now);
+}
+
+/**
+ * Re-enqueues active ads whose `last_seen_at` has fallen behind (e.g. off main crawler pages)
+ * so the verifier can re-check availability and sync current prices.
+ */
+export async function enqueueUnseenCarrosForPriceResync(opts?: {
+  seenDays?: number;
+  limit?: number;
+  maxAttempts?: number;
+  now?: Date;
+}): Promise<{
+  scanned: number;
+  created: number;
+  requeued: number;
+  skipped: number;
+}> {
+  const now = opts?.now ?? new Date();
+  const seenDays = opts?.seenDays ?? resolveVerificationStaleDays();
+  const limit = opts?.limit ?? 10_000;
+  const maxAttempts = opts?.maxAttempts ?? resolveVerificationMaxAttempts();
+  const cutoff = new Date(now.getTime() - seenDays * 86_400_000);
+
+  const unseenCars = await CarrosRepository.getActivePastHardTtl(cutoff, limit);
+  return enqueueCarroRowsForVerification(unseenCars, maxAttempts, now);
 }
 
 export async function processVerificationQueueBatch(opts?: {
@@ -677,6 +715,7 @@ export async function processVerificationQueueBatch(opts?: {
   reclaimed: number;
   claimed: number;
   verifiedActive: number;
+  pricesUpdated: number;
   deactivated: number;
   retried: number;
   needsReview: number;
@@ -706,6 +745,7 @@ export async function processVerificationQueueBatch(opts?: {
       reclaimed,
       claimed: 0,
       verifiedActive: 0,
+      pricesUpdated: 0,
       deactivated: 0,
       retried: 0,
       needsReview: 0,
@@ -714,6 +754,7 @@ export async function processVerificationQueueBatch(opts?: {
   }
 
   let verifiedActive = 0;
+  let pricesUpdated = 0;
   let deactivated = 0;
   let retried = 0;
   let needsReview = 0;
@@ -775,6 +816,7 @@ export async function processVerificationQueueBatch(opts?: {
       reclaimed,
       claimed: claimed.length,
       verifiedActive,
+      pricesUpdated,
       deactivated,
       retried,
       needsReview,
@@ -825,7 +867,25 @@ export async function processVerificationQueueBatch(opts?: {
     }
 
     if (res.status === "active") {
-      await CarrosRepository.touchVerified(car.id, now, false);
+      const syncRes = await CarrosRepository.syncVerifiedListing(
+        car,
+        res.snapshot,
+        now,
+        false,
+      );
+      if (syncRes.priceChanged) {
+        pricesUpdated++;
+        Logger.info(
+          {
+            carroId: car.id,
+            ref: car.ref,
+            previousPrice: syncRes.previousPrice,
+            newPrice: syncRes.newPrice,
+            priceSource: res.snapshot?.priceSource,
+          },
+          "Updated listing price during verification",
+        );
+      }
       await CarrosRepository.resolveReportsByRef(
         car.ref,
         "confirmed_active",
@@ -842,6 +902,7 @@ export async function processVerificationQueueBatch(opts?: {
         completedAt: now,
         lockedAt: null,
         nextAttemptAt: null,
+        ...(syncRes.priceChanged ? { price: syncRes.newPrice } : {}),
       });
       verifiedActive++;
       return;
@@ -899,6 +960,7 @@ export async function processVerificationQueueBatch(opts?: {
     reclaimed,
     claimed: claimed.length,
     verifiedActive,
+    pricesUpdated,
     deactivated,
     retried,
     needsReview,

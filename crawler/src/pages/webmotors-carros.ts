@@ -41,7 +41,7 @@ export const WEBMOTORS_CAR_SELECTORS: DomCardSelectors = {
   href: 'a[href*="/comprar/"]',
   address: "[class*='Location'], [data-testid*='location'], address",
   price:
-    "[data-testid*='price'], [class*='Price'], strong:has-text('R$'), h3",
+    "[data-testid*='price']:not([class*='old']):not([class*='Old']), [class*='Price']:not([class*='old']):not([class*='Old']), h3",
   details: "[class*='Details'], [class*='Spec'], [class*='Info'] span, li",
   seller: "[class*='Seller'], [data-testid*='seller']",
   date: '[data-testid*="date"], [class*="Date"], time',

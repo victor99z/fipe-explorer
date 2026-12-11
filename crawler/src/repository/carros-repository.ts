@@ -3,6 +3,7 @@ import { getAdapter } from "../clients/db";
 import type {
   AvailabilityReportRow,
   CarroHistoryEventType,
+  CarroPatch,
   CarroRow,
   ListingRow,
   VerificationQueueCounts,
@@ -18,6 +19,8 @@ import {
   inferPortalName,
   type AlertCandidateCar,
 } from "../services/alert-matcher";
+import { computeFipeDiffPct } from "../services/fipe-enricher";
+import type { ListingLiveSnapshot } from "../services/listing-availability";
 
 export type {
   AvailabilityReportRow,
@@ -720,6 +723,228 @@ export class CarrosRepository {
       ...(alsoTouchLastSeen ? { lastSeenAt: now } : {}),
       updated: now,
     });
+  }
+
+  /**
+   * Updates verification timestamp and synchronizes live price, mileage,
+   * published date, FIPE diff, history snapshot, and price-drop alerts when changed.
+   */
+  static async syncVerifiedListing(
+    carro: CarroRow,
+    snapshot?: ListingLiveSnapshot,
+    now = new Date(),
+    alsoTouchLastSeen = false,
+  ): Promise<{
+    priceChanged: boolean;
+    mileageChanged: boolean;
+    publishedAtUpdated: boolean;
+    previousPrice: number;
+    newPrice: number;
+  }> {
+    const db = getAdapter();
+    const validPrice =
+      typeof snapshot?.price === "number" &&
+      Number.isFinite(snapshot.price) &&
+      snapshot.price >= 3000 &&
+      snapshot.price <= 5_000_000
+        ? Math.round(snapshot.price)
+        : undefined;
+    const validKm =
+      typeof snapshot?.mileageKm === "number" &&
+      Number.isFinite(snapshot.mileageKm) &&
+      snapshot.mileageKm > 0 &&
+      snapshot.mileageKm <= 1_500_000
+        ? Math.round(snapshot.mileageKm)
+        : undefined;
+    const parsedPubIso = snapshot?.publishedAt
+      ? parsePublishedDate(snapshot.publishedAt, now)
+      : null;
+    const parsedPublishedAt = parsedPubIso ? new Date(parsedPubIso) : null;
+
+    const prevPrice = carro.price ?? 0;
+    const priceChanged = validPrice !== undefined && prevPrice !== validPrice;
+    const priceDropped =
+      validPrice !== undefined && prevPrice > 0 && validPrice < prevPrice;
+    const newPrice = validPrice ?? prevPrice;
+
+    const prevKm = carro.mileageKm ?? 0;
+    const mileageChanged = validKm !== undefined && prevKm !== validKm;
+    const effectiveKm = validKm ?? prevKm;
+
+    const nextPublishedAt =
+      parsedPublishedAt &&
+      !Number.isNaN(parsedPublishedAt.getTime()) &&
+      (!carro.publishedAt ||
+        parsedPublishedAt.getTime() < carro.publishedAt.getTime())
+        ? parsedPublishedAt
+        : null;
+    const publishedAtUpdated = Boolean(nextPublishedAt);
+
+    const patch: CarroPatch = {
+      lastVerifiedAt: now,
+      ...(alsoTouchLastSeen ? { lastSeenAt: now } : {}),
+      updated: now,
+    };
+
+    let nextFipeDiffPct: number | undefined;
+    if (priceChanged) {
+      patch.price = newPrice;
+      nextFipeDiffPct = computeFipeDiffPct(newPrice, carro.fipePrice);
+      if (nextFipeDiffPct !== undefined) {
+        patch.fipeDiffPct = nextFipeDiffPct;
+      }
+      patch.initialPrice =
+        carro.initialPrice && carro.initialPrice > 0
+          ? carro.initialPrice
+          : prevPrice > 0
+            ? prevPrice
+            : newPrice;
+      patch.lowestPrice = minPositive(carro.lowestPrice, prevPrice, newPrice);
+      patch.highestPrice = maxPositive(carro.highestPrice, prevPrice, newPrice);
+      patch.priceChangesCount =
+        (carro.priceChangesCount ?? 0) + (prevPrice > 0 ? 1 : 0);
+      patch.lastPriceChangeAt =
+        prevPrice > 0 ? now : (carro.lastPriceChangeAt ?? null);
+    }
+
+    if (mileageChanged) {
+      patch.mileageKm = effectiveKm;
+    }
+    if (nextPublishedAt) {
+      patch.publishedAt = nextPublishedAt;
+    }
+
+    if (priceChanged || mileageChanged || nextPublishedAt) {
+      let mergedFeatures: Record<string, unknown> = {};
+      if (carro.features) {
+        try {
+          const parsed = JSON.parse(carro.features);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            mergedFeatures = parsed as Record<string, unknown>;
+          }
+        } catch {
+          mergedFeatures = {};
+        }
+      }
+      if (priceChanged) {
+        mergedFeatures.price = newPrice;
+        if (nextFipeDiffPct !== undefined) {
+          mergedFeatures.fipe_diff_pct = nextFipeDiffPct;
+        }
+      }
+      if (mileageChanged) {
+        mergedFeatures.mileage_km = effectiveKm;
+      }
+      if (nextPublishedAt) {
+        mergedFeatures.published_at = nextPublishedAt.toISOString();
+      }
+      patch.features = JSON.stringify(mergedFeatures);
+    }
+
+    await db.patchCarro(carro.id, patch);
+
+    const effectiveFipeDiffPct =
+      nextFipeDiffPct ?? carro.fipeDiffPct ?? undefined;
+
+    if ((priceChanged || mileageChanged) && newPrice > 0) {
+      try {
+        await db.insertCarroHistory({
+          carroId: carro.id,
+          ref: carro.ref,
+          idListing: carro.idListing,
+          portal: inferPortalName(carro.ref),
+          textDescription: carro.textDescription,
+          brand: carro.brand ?? undefined,
+          model: carro.model ?? undefined,
+          version: carro.version ?? undefined,
+          year: carro.year ?? 0,
+          price: newPrice,
+          previousPrice: prevPrice > 0 ? prevPrice : undefined,
+          priceDelta:
+            priceChanged && prevPrice > 0 ? newPrice - prevPrice : 0,
+          mileageKm: effectiveKm,
+          previousMileageKm: prevKm > 0 ? prevKm : undefined,
+          transmission: carro.transmission ?? undefined,
+          fuel: carro.fuel ?? undefined,
+          engineSize: carro.engineSize ?? undefined,
+          isTurbo: carro.isTurbo,
+          sellerType: carro.sellerType ?? undefined,
+          neighborhood: carro.neighborhood ?? undefined,
+          city: carro.city ?? undefined,
+          state: carro.state ?? undefined,
+          fipePrice: carro.fipePrice ?? undefined,
+          fipeCode: carro.fipeCode ?? undefined,
+          fipeBrand: carro.fipeBrand ?? undefined,
+          fipeModel: carro.fipeModel ?? undefined,
+          fipeYear: carro.fipeYear ?? undefined,
+          fipeRefPeriod: carro.fipeRefPeriod ?? undefined,
+          fipeDiffPct: effectiveFipeDiffPct,
+          eventType: priceChanged ? "price_change" : "mileage_change",
+          recordedAt: now,
+        });
+      } catch (err) {
+        Logger.warn(
+          {
+            err: err instanceof Error ? err.message : String(err),
+            ref: carro.ref,
+          },
+          "Failed to record verified listing change history snapshot",
+        );
+      }
+    }
+
+    if (priceDropped) {
+      try {
+        await evaluateAlertsForCar({
+          car: {
+            id: carro.id,
+            ref: carro.ref,
+            title:
+              carro.textDescription ||
+              ([carro.brand, carro.model, carro.version]
+                .filter(Boolean)
+                .join(" ") ||
+                carro.ref),
+            brand: carro.brand ?? undefined,
+            model: carro.model ?? undefined,
+            version: carro.version ?? undefined,
+            year: carro.year ?? undefined,
+            price: newPrice,
+            mileageKm: effectiveKm,
+            transmission: carro.transmission ?? undefined,
+            fuel: carro.fuel ?? undefined,
+            isTurbo: carro.isTurbo,
+            city: carro.city ?? undefined,
+            neighborhood: carro.neighborhood ?? undefined,
+            fipeCode: carro.fipeCode ?? undefined,
+            fipeBrand: carro.fipeBrand ?? undefined,
+            fipeModel: carro.fipeModel ?? undefined,
+            fipePrice: carro.fipePrice ?? undefined,
+            fipeDiffPct: effectiveFipeDiffPct,
+          },
+          isNew: false,
+          priceDropped: true,
+          previousPrice: prevPrice,
+          now,
+        });
+      } catch (err) {
+        Logger.warn(
+          {
+            err: err instanceof Error ? err.message : String(err),
+            ref: carro.ref,
+          },
+          "Failed to evaluate car alerts on verified price drop",
+        );
+      }
+    }
+
+    return {
+      priceChanged,
+      mileageChanged,
+      publishedAtUpdated,
+      previousPrice: prevPrice,
+      newPrice,
+    };
   }
 
   static async markListingUnavailable(

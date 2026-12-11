@@ -40,7 +40,8 @@ export const OLX_CAR_SELECTORS: DomCardSelectors = {
   title: "h2",
   href: 'a[data-testid="adcard-link"], a.olx-adcard__link, a[href]',
   address: "p.olx-adcard__location, .olx-adcard__location",
-  price: "h3.olx-adcard__price, [data-testid='adcard-price'], [class*='price']",
+  price:
+    "h3.olx-adcard__price, [data-testid='adcard-price'], [class*='adcard__price']:not([class*='old-price']), [class*='price']:not([class*='old-price']):not([class*='old_price'])",
   details:
     ".olx-adcard__detail, [class*='adcard__detail'], [class*='labels'] span, ul li",
   seller: "[class*='pro'], [data-testid*='pro']",

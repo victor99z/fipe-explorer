@@ -1355,6 +1355,23 @@ export class PocketBaseAdapter implements DbAdapter {
     if (data.features !== undefined) {
       body.features = parseJsonField(data.features);
     }
+    if (data.price !== undefined) body.price = data.price;
+    if (data.mileageKm !== undefined) body.mileage_km = data.mileageKm;
+    if (data.fipeDiffPct !== undefined) body.fipe_diff_pct = data.fipeDiffPct;
+    if (data.initialPrice !== undefined) body.initial_price = data.initialPrice;
+    if (data.lowestPrice !== undefined) body.lowest_price = data.lowestPrice;
+    if (data.highestPrice !== undefined) body.highest_price = data.highestPrice;
+    if (data.priceChangesCount !== undefined) {
+      body.price_changes_count = data.priceChangesCount;
+    }
+    if (data.lastPriceChangeAt !== undefined) {
+      body.last_price_change_at = data.lastPriceChangeAt
+        ? data.lastPriceChangeAt.toISOString()
+        : "";
+    }
+    if (data.publishedAt !== undefined) {
+      body.published_at = data.publishedAt ? data.publishedAt.toISOString() : "";
+    }
     if (data.isFavorite !== undefined) body.is_favorite = data.isFavorite;
     if (data.isHidden !== undefined) body.is_hidden = data.isHidden;
     if (data.notes !== undefined) body.notes = data.notes;
@@ -1722,36 +1739,49 @@ export class PocketBaseAdapter implements DbAdapter {
       `${baseFilter} && (last_seen_at = "" || last_seen_at < {:cutoff})`,
       { cutoff: cutoffStr },
     );
-    const perPage = Math.min(Math.max(limit, 100), 500);
-    let res: { items: Array<Record<string, unknown>> };
-    try {
-      res = await this.pb
-        .collection(PB_CAR_COLLECTIONS.CARROS)
-        .getList<Record<string, unknown>>(1, perPage, {
-          filter: cutoffFilter,
-          sort: "last_seen_at,updated",
-        });
-    } catch (err) {
-      if (getHttpStatus(err) === 400) {
+
+    const perPage = 200;
+    const cutoffMs = seenBefore.getTime();
+    const collected: CarroRow[] = [];
+    let page = 1;
+    let useFallbackFilter = false;
+
+    while (collected.length < limit) {
+      let res: { items: Array<Record<string, unknown>>; totalPages?: number };
+      try {
         res = await this.pb
           .collection(PB_CAR_COLLECTIONS.CARROS)
-          .getList<Record<string, unknown>>(1, perPage, {
-            filter: baseFilter,
+          .getList<Record<string, unknown>>(page, perPage, {
+            filter: useFallbackFilter ? baseFilter : cutoffFilter,
             sort: "last_seen_at,updated",
           });
-      } else {
+      } catch (err) {
+        if (getHttpStatus(err) === 400 && !useFallbackFilter) {
+          useFallbackFilter = true;
+          page = 1;
+          collected.length = 0;
+          continue;
+        }
         throw err;
       }
+
+      if (res.items.length === 0) break;
+
+      for (const raw of res.items) {
+        const row = toCarroRow(raw);
+        const seenAt = row.lastSeenAt ?? row.updated ?? row.created;
+        if (seenAt ? seenAt.getTime() < cutoffMs : true) {
+          collected.push(row);
+          if (collected.length >= limit) break;
+        }
+      }
+
+      const totalPages = Math.max(1, res.totalPages ?? 1);
+      if (page >= totalPages) break;
+      page++;
     }
 
-    const cutoffMs = seenBefore.getTime();
-    return res.items
-      .map(toCarroRow)
-      .filter((row) => {
-        const seenAt = row.lastSeenAt ?? row.updated ?? row.created;
-        return seenAt ? seenAt.getTime() < cutoffMs : true;
-      })
-      .slice(0, limit);
+    return collected.slice(0, limit);
   }
 
   async isRefBlocked(ref: string): Promise<boolean> {

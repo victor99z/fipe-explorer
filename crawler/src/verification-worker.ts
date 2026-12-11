@@ -4,6 +4,7 @@ import { CrawlerRunsRepository } from "./repository/crawler-runs-repository";
 import {
   createAdaptiveThrottleState,
   enqueueStaleCarrosForVerification,
+  enqueueUnseenCarrosForPriceResync,
   evaluateBatchThrottle,
   processVerificationQueueBatch,
   resolveEffectiveVerificationProfile,
@@ -20,8 +21,10 @@ interface WorkerCliOptions {
   once: boolean;
   drain: boolean;
   enqueueOnly: boolean;
+  resyncPrices: boolean;
   limit: number | null;
   staleDays: number | null;
+  seenDays: number | null;
 }
 
 function parsePositiveIntArg(argv: string[], prefix: string): number | null {
@@ -35,10 +38,23 @@ function parseArgs(argv: string[]): WorkerCliOptions {
   const daemon = argv.includes("--daemon");
   const drain = argv.includes("--drain");
   const enqueueOnly = argv.includes("--enqueue-only");
-  const once = argv.includes("--once") || (!daemon && !drain && !enqueueOnly);
+  const resyncPrices = argv.includes("--resync-prices");
+  const once =
+    argv.includes("--once") ||
+    (!daemon && !drain && !enqueueOnly && !resyncPrices);
   const limit = parsePositiveIntArg(argv, "--limit=");
   const staleDays = parsePositiveIntArg(argv, "--stale-days=");
-  return { daemon, once, drain, enqueueOnly, limit, staleDays };
+  const seenDays = parsePositiveIntArg(argv, "--seen-days=");
+  return {
+    daemon,
+    once,
+    drain,
+    enqueueOnly,
+    resyncPrices,
+    limit,
+    staleDays,
+    seenDays,
+  };
 }
 
 function hasPocketBaseCredentials(): boolean {
@@ -72,6 +88,21 @@ async function main(): Promise<void> {
   if (!opts.daemon) {
     await getAdapter().ensureSchema();
     await CrawlerRunsRepository.init();
+
+    if (opts.resyncPrices) {
+      const resynced = await enqueueUnseenCarrosForPriceResync({
+        seenDays: opts.seenDays ?? staleDays,
+        limit: opts.limit ?? 15_000,
+      });
+      Logger.info(
+        { seenDays: opts.seenDays ?? staleDays, ...resynced },
+        "Unseen ads verification price-resync enqueue scan completed",
+      );
+      if (!opts.once && !opts.drain && !opts.enqueueOnly) {
+        await CrawlerRunsRepository.flushLogs();
+        return;
+      }
+    }
 
     const enqueued = await enqueueStaleCarrosForVerification({
       staleDays,

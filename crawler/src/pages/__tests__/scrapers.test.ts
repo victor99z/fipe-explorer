@@ -2,14 +2,16 @@ import { describe, expect, test } from "bun:test";
 import {
   isValidOlxCarUrl,
   mapOlxCarCard,
+  OLX_CAR_SELECTORS,
   parseOlxNextData,
 } from "../olx-carros";
 import {
   isValidWebmotorsCarUrl,
   mapWebmotorsCarCard,
   parseWebmotorsNextData,
+  WEBMOTORS_CAR_SELECTORS,
 } from "../webmotors-carros";
-import { parseCarJsonLdBlocks } from "../extractors";
+import { parseCarJsonLdBlocks, splitCssSelectors } from "../extractors";
 import { resolveScraperForListing } from "../index";
 import { inferLocationFromUrl } from "../../utils/location";
 import {
@@ -464,5 +466,187 @@ describe("Webmotors carros scraper", () => {
     });
     expect(benignAzionLive.status).toBe("active");
     expect(benignAzionLive.reason).toBe("puppeteer_live");
+    expect(benignAzionLive.snapshot).toBeUndefined();
+  });
+
+  test("splits compound CSS price selectors in priority order without breaking :not() clauses", () => {
+    const olxParts = splitCssSelectors(OLX_CAR_SELECTORS.price!);
+    expect(olxParts[0]).toBe("h3.olx-adcard__price");
+    expect(olxParts).toContain(
+      "[class*='price']:not([class*='old-price']):not([class*='old_price'])",
+    );
+
+    const wmParts = splitCssSelectors(WEBMOTORS_CAR_SELECTORS.price!);
+    expect(wmParts[0]).toBe(
+      "[data-testid*='price']:not([class*='old']):not([class*='Old'])",
+    );
+    expect(wmParts.some((p) => p.includes(":has-text"))).toBe(false);
+  });
+
+  test("extracts live price, mileage and publishedAt from OLX __ADVIEW_STATE__, Webmotors __NEXT_DATA__, JSON-LD and DOM box safely", () => {
+    const poloUrl =
+      "https://sc.olx.com.br/norte-de-santa-catarina/autos-e-pecas/carros-vans-e-utilitarios/vw-polo-comfortline-2024-1555919180";
+
+    // 1. OLX __ADVIEW_STATE__ (ignores oldPrice R$ 81.870)
+    const adViewLive = classifyListingPageContent({
+      url: poloUrl,
+      finalUrl: poloUrl,
+      httpStatus: 200,
+      title: "Volkswagen Polo Comfortline 2024",
+      bodyText: "Volkswagen Polo Comfortline TSI 1.0 Flex Automático Joinville SC ".repeat(4),
+      adViewState: {
+        queries: [
+          {
+            queryKey: ["ad", 1555919180],
+            state: {
+              data: {
+                listId: 1555919180,
+                priceValue: "R$ 81.500",
+                price: "R$ 81.500",
+                oldPrice: "R$ 81.870",
+                origListTime: "2026-11-24T13:15:00.000Z",
+                properties: [
+                  { name: "regdate", value: "2024" },
+                  { name: "mileage", value: "55526" },
+                ],
+              },
+            },
+          },
+        ],
+      },
+      checkedVia: "puppeteer",
+    });
+    expect(adViewLive.status).toBe("active");
+    expect(adViewLive.snapshot).toEqual({
+      price: 81500,
+      mileageKm: 55526,
+      publishedAt: "2026-11-24T13:15:00.000Z",
+      priceSource: "adview_state",
+    });
+
+    // 2. HTML script extraction + JSON-LD Person.makesOffer while ignoring ItemList widgets
+    const jsonLdLive = classifyListingPageContent({
+      url: poloUrl,
+      finalUrl: poloUrl,
+      httpStatus: 200,
+      title: "Volkswagen Polo Comfortline 2024",
+      bodyText: "Volkswagen Polo Comfortline TSI Joinville ".repeat(4),
+      html: `
+        <html><body>
+          <script type="application/ld+json">${JSON.stringify({
+            "@type": "ItemList",
+            itemListElement: [
+              {
+                "@type": "ListItem",
+                item: { "@type": "Car", name: "Promo", offers: { price: 35838 } },
+              },
+            ],
+          })}</script>
+          <script type="application/ld+json">${JSON.stringify({
+            "@context": "https://schema.org",
+            "@type": "Person",
+            name: "Luciano Da Silva",
+            makesOffer: {
+              "@type": "Offer",
+              priceSpecification: { "@type": "UnitPriceSpecification", price: "81500" },
+              itemOffered: {
+                "@type": "Car",
+                mileageFromOdometer: { value: "55.526 km" },
+                datePosted: "2026-11-24T12:00:00Z",
+              },
+            },
+          })}</script>
+        </body></html>
+      `,
+      checkedVia: "http",
+    });
+    expect(jsonLdLive.status).toBe("active");
+    expect(jsonLdLive.snapshot).toEqual({
+      price: 81500,
+      mileageKm: 55526,
+      publishedAt: "2026-11-24T12:00:00.000Z",
+      priceSource: "json_ld",
+    });
+
+    // 3. Webmotors __NEXT_DATA__
+    const wmUrl =
+      "https://www.webmotors.com.br/comprar/vw/polo/comfortline/4-portas/2024/55990011";
+    const wmLive = classifyListingPageContent({
+      url: wmUrl,
+      finalUrl: wmUrl,
+      httpStatus: 200,
+      title: "Volkswagen Polo 2024",
+      bodyText: "Volkswagen Polo Comfortline Automático 2024 Joinville ".repeat(4),
+      nextData: {
+        props: {
+          pageProps: {
+            info: {
+              PublicationDate: "2026-11-20T09:30:00Z",
+              Prices: { Price: 81500 },
+              Specification: { Odometer: 55526 },
+            },
+          },
+        },
+      },
+      checkedVia: "puppeteer",
+    });
+    expect(wmLive.status).toBe("active");
+    expect(wmLive.snapshot).toEqual({
+      price: 81500,
+      mileageKm: 55526,
+      publishedAt: "2026-11-20T09:30:00.000Z",
+      priceSource: "next_data",
+    });
+
+    // 4. Scoped DOM fallback accepts valid price box and rejects installments or junk
+    const domValid = classifyListingPageContent({
+      url: poloUrl,
+      finalUrl: poloUrl,
+      httpStatus: 200,
+      bodyText: "Volkswagen Polo Comfortline Joinville ".repeat(4),
+      domPriceText: "R$ 81.500",
+      checkedVia: "puppeteer",
+    });
+    expect(domValid.snapshot).toEqual({ price: 81500, priceSource: "dom_price_box" });
+
+    const domInstallment = classifyListingPageContent({
+      url: poloUrl,
+      finalUrl: poloUrl,
+      httpStatus: 200,
+      bodyText: "Volkswagen Polo Comfortline Joinville ".repeat(4),
+      domPriceText: "48x R$ 2.157,74",
+      checkedVia: "puppeteer",
+    });
+    expect(domInstallment.snapshot).toBeUndefined();
+
+    const domTooCheap = classifyListingPageContent({
+      url: poloUrl,
+      finalUrl: poloUrl,
+      httpStatus: 200,
+      bodyText: "Volkswagen Polo Comfortline Joinville ".repeat(4),
+      domPriceText: "R$ 1.800",
+      checkedVia: "puppeteer",
+    });
+    expect(domTooCheap.snapshot).toBeUndefined();
+
+    // 5. Inactive __ADVIEW_STATE__ produces inactive without snapshot
+    const adViewInactive = classifyListingPageContent({
+      url: poloUrl,
+      finalUrl: poloUrl,
+      httpStatus: 200,
+      bodyText: "Volkswagen Polo Comfortline ".repeat(4),
+      adViewState: {
+        queries: [
+          {
+            queryKey: ["ad", 1555919180],
+            state: { data: { status: "inactive", priceValue: "R$ 81.500" } },
+          },
+        ],
+      },
+      checkedVia: "puppeteer",
+    });
+    expect(adViewInactive.status).toBe("inactive");
+    expect(adViewInactive.reason).toBe("puppeteer_adview_inactive");
+    expect(adViewInactive.snapshot).toBeUndefined();
   });
 });

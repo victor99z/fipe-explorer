@@ -263,7 +263,7 @@ async function runVerifyReportsPass(limit = 100): Promise<{
 
     if (check.status === "active") {
       if (row) {
-        await CarrosRepository.touchVerified(row.id, now, true);
+        await CarrosRepository.syncVerifiedListing(row, check.snapshot, now, true);
       }
       await CarrosRepository.resolveReportsByRef(
         ref,
@@ -352,7 +352,12 @@ async function runVerifyStalePass(params: {
       await CarrosRepository.markListingUnavailable(entry.row, entry.res.reason, now);
       deactivated++;
     } else if (entry.res.status === "active") {
-      await CarrosRepository.touchVerified(entry.row.id, now, true);
+      await CarrosRepository.syncVerifiedListing(
+        entry.row,
+        entry.res.snapshot,
+        now,
+        true,
+      );
       renewed++;
     } else {
       unknownEntries.push(entry);
@@ -375,7 +380,12 @@ async function runVerifyStalePass(params: {
       await CarrosRepository.markListingUnavailable(entry.row, finalRes.reason, now);
       deactivated++;
     } else if (finalRes.status === "active") {
-      await CarrosRepository.touchVerified(entry.row.id, now, true);
+      await CarrosRepository.syncVerifiedListing(
+        entry.row,
+        finalRes.snapshot,
+        now,
+        true,
+      );
       renewed++;
     } else {
       const title =

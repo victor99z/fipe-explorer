@@ -415,6 +415,45 @@ export async function extractNextDataScript(
   });
 }
 
+export function splitCssSelectors(query: string): string[] {
+  const selectors: string[] = [];
+  let current = "";
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let quoteChar: string | null = null;
+
+  for (let i = 0; i < query.length; i++) {
+    const ch = query[i]!;
+    if (quoteChar) {
+      current += ch;
+      if (ch === quoteChar && query[i - 1] !== "\\") {
+        quoteChar = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quoteChar = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === "(") parenDepth++;
+    else if (ch === ")" && parenDepth > 0) parenDepth--;
+    else if (ch === "[") bracketDepth++;
+    else if (ch === "]" && bracketDepth > 0) bracketDepth--;
+
+    if (ch === "," && parenDepth === 0 && bracketDepth === 0) {
+      const trimmed = current.trim();
+      if (trimmed) selectors.push(trimmed);
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  const tail = current.trim();
+  if (tail) selectors.push(tail);
+  return selectors;
+}
+
 export async function extractDomCarCards(
   page: Page,
   selectors: DomCardSelectors,
@@ -422,9 +461,56 @@ export async function extractDomCarCards(
   return page.$$eval(
     selectors.cardSelector,
     (elements, sel) => {
+      const splitSelectors = (query: string): string[] => {
+        const list: string[] = [];
+        let buf = "";
+        let paren = 0;
+        let bracket = 0;
+        let quote: string | null = null;
+
+        for (let i = 0; i < query.length; i++) {
+          const ch = query[i]!;
+          if (quote) {
+            buf += ch;
+            if (ch === quote && query[i - 1] !== "\\") {
+              quote = null;
+            }
+            continue;
+          }
+          if (ch === "'" || ch === '"') {
+            quote = ch;
+            buf += ch;
+            continue;
+          }
+          if (ch === "(") paren++;
+          else if (ch === ")" && paren > 0) paren--;
+          else if (ch === "[") bracket++;
+          else if (ch === "]" && bracket > 0) bracket--;
+
+          if (ch === "," && paren === 0 && bracket === 0) {
+            const trimmed = buf.trim();
+            if (trimmed) list.push(trimmed);
+            buf = "";
+          } else {
+            buf += ch;
+          }
+        }
+        const tail = buf.trim();
+        if (tail) list.push(tail);
+        return list;
+      };
+
       const readText = (el: Element, query?: string): string => {
         if (!query) return "";
-        return el.querySelector(query)?.textContent?.trim() ?? "";
+        for (const sub of splitSelectors(query)) {
+          try {
+            const txt = el.querySelector(sub)?.textContent?.trim() ?? "";
+            if (txt) return txt;
+          } catch {
+            // Ignore unsupported sub-selectors and continue to fallback
+          }
+        }
+        return "";
       };
 
       const readAllText = (el: Element, query?: string): string => {
